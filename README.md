@@ -11,3 +11,6 @@ RateLimit is a rate limiter built in golang (or maybe c++)
 **Cool things that can come out of this**
 1. Write a blog post of the process of designing it and building it. 
 2. Write an indepth blog post where you dive deeper in each task.
+
+**Workflow**
+Branching, releases, and versioning follow the git flow in [`docs/git-flow.md`](docs/git-flow.md).
