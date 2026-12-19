@@ -1,0 +1,10 @@
+# Example local gateway config. Polled every 2 seconds.
+trusted_proxies: []
+rules:
+  - id: login-burst
+    identity: ip
+    capacity: 10
+    refill_rate: 10 # tokens per second
+    scope: local
+    endpoints:
+      - exact: /login

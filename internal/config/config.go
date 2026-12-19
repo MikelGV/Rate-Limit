@@ -1,0 +1,156 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/netip"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/MikelGV/Rate-Limit/internal/limiter"
+)
+
+// Snapshot is a validated, immutable view of the local YAML config.
+type Snapshot struct {
+	TrustedProxies []netip.Prefix
+	Rules          []limiter.Rule
+}
+
+type rawConfig struct {
+	TrustedProxies []string  `yaml:"trusted_proxies"`
+	Rules          []rawRule `yaml:"rules"`
+}
+
+type rawRule struct {
+	ID         string        `yaml:"id"`
+	Identity   string        `yaml:"identity"`
+	Capacity   int           `yaml:"capacity"`
+	RefillRate float64       `yaml:"refill_rate"`
+	Scope      string        `yaml:"scope"`
+	Endpoints  []rawEndpoint `yaml:"endpoints"`
+}
+
+type rawEndpoint struct {
+	Exact  string `yaml:"exact"`
+	Prefix string `yaml:"prefix"`
+}
+
+// Parse validates YAML config and compiles it into a Snapshot. Any invalid
+// rule rejects the whole config.
+func Parse(data []byte) (*Snapshot, error) {
+	var raw rawConfig
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&raw); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("config is empty")
+		}
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+
+	snapshot := &Snapshot{}
+	for _, proxy := range raw.TrustedProxies {
+		prefix, err := parseProxy(proxy)
+		if err != nil {
+			return nil, fmt.Errorf("trusted_proxies: %w", err)
+		}
+		snapshot.TrustedProxies = append(snapshot.TrustedProxies, prefix)
+	}
+
+	seenIDs := make(map[string]struct{}, len(raw.Rules))
+	for i, rule := range raw.Rules {
+		compiled, err := compileRule(rule)
+		if err != nil {
+			return nil, fmt.Errorf("rules[%d]: %w", i, err)
+		}
+		if _, exists := seenIDs[compiled.ID]; exists {
+			return nil, fmt.Errorf("rules[%d]: duplicate rule id %q", i, compiled.ID)
+		}
+		seenIDs[compiled.ID] = struct{}{}
+		snapshot.Rules = append(snapshot.Rules, compiled)
+	}
+	return snapshot, nil
+}
+
+func compileRule(raw rawRule) (limiter.Rule, error) {
+	if strings.TrimSpace(raw.ID) == "" {
+		return limiter.Rule{}, errors.New("id is required")
+	}
+	identity := limiter.IdentityType(raw.Identity)
+	if identity != limiter.IdentityIP {
+		return limiter.Rule{}, fmt.Errorf("identity %q is not supported yet; only %q is supported", raw.Identity, limiter.IdentityIP)
+	}
+	if raw.Capacity <= 0 {
+		return limiter.Rule{}, fmt.Errorf("capacity must be positive, got %d", raw.Capacity)
+	}
+	if math.IsNaN(raw.RefillRate) || math.IsInf(raw.RefillRate, 0) || raw.RefillRate <= 0 {
+		return limiter.Rule{}, fmt.Errorf("refill_rate must be a positive number, got %v", raw.RefillRate)
+	}
+	scope := limiter.Scope(raw.Scope)
+	if scope == "" {
+		scope = limiter.ScopeLocal
+	}
+	if scope != limiter.ScopeLocal {
+		return limiter.Rule{}, fmt.Errorf("scope %q is not supported yet; only %q is supported", raw.Scope, limiter.ScopeLocal)
+	}
+
+	rule := limiter.Rule{
+		ID:           raw.ID,
+		IdentityType: identity,
+		Capacity:     raw.Capacity,
+		RefillRate:   raw.RefillRate,
+		Scope:        scope,
+	}
+	for j, endpoint := range raw.Endpoints {
+		matcher, err := compileEndpoint(endpoint)
+		if err != nil {
+			return limiter.Rule{}, fmt.Errorf("endpoints[%d]: %w", j, err)
+		}
+		rule.Endpoints = append(rule.Endpoints, matcher)
+	}
+	return rule, nil
+}
+
+func compileEndpoint(raw rawEndpoint) (limiter.EndpointMatcher, error) {
+	hasExact := strings.TrimSpace(raw.Exact) != ""
+	hasPrefix := strings.TrimSpace(raw.Prefix) != ""
+	if hasExact == hasPrefix {
+		return limiter.EndpointMatcher{}, errors.New("endpoint must set exactly one of exact or prefix")
+	}
+	value := raw.Exact
+	if hasPrefix {
+		value = raw.Prefix
+	}
+	if strings.ContainsAny(value, "?#") {
+		return limiter.EndpointMatcher{}, fmt.Errorf("endpoint matcher %q must not contain a query string or fragment", value)
+	}
+	if !strings.HasPrefix(value, "/") {
+		return limiter.EndpointMatcher{}, fmt.Errorf("endpoint matcher %q must start with /", value)
+	}
+	normalized := limiter.NormalizePath(value)
+	if hasExact {
+		return limiter.EndpointMatcher{Exact: normalized}, nil
+	}
+	return limiter.EndpointMatcher{Prefix: normalized}, nil
+}
+
+func parseProxy(value string) (netip.Prefix, error) {
+	value = strings.TrimSpace(value)
+	if strings.Contains(value, "/") {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil {
+			return netip.Prefix{}, fmt.Errorf("invalid CIDR %q: %w", value, err)
+		}
+		return prefix.Masked(), nil
+	}
+	addr, err := netip.ParseAddr(value)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("invalid IP or CIDR %q: %w", value, err)
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
+}
