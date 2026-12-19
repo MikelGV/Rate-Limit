@@ -1,6 +1,17 @@
 # Git flow
 
-RateLimit uses a lightweight git-flow: two long-lived branches, short-lived branches for work, and annotated SemVer tags for releases. The repo's `.git/config` already has the matching `gitflow.*` values (`dev` is the develop branch), so a `git-flow` CLI that reads them will work as-is.
+RateLimit uses a lightweight git-flow: two long-lived branches, short-lived branches for work, and annotated SemVer tags for releases. `dev` is the develop branch.
+
+A fresh clone can configure the matching `gitflow.*` values for a `git-flow` CLI with:
+
+```sh
+git config gitflow.branch.master main
+git config gitflow.branch.develop dev
+git config gitflow.prefix.feature feature/
+git config gitflow.prefix.release release/
+git config gitflow.prefix.hotfix hotfix/
+git config gitflow.prefix.versiontag v
+```
 
 ## Branches
 
