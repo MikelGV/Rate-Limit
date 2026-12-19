@@ -14,7 +14,9 @@ import (
 type IdentityType string
 
 const (
-	IdentityIP IdentityType = "ip"
+	IdentityUser   IdentityType = "user"
+	IdentityIP     IdentityType = "ip"
+	IdentityAPIKey IdentityType = "apikey"
 )
 
 // Scope is whether a rule is enforced independently per instance or shared
@@ -128,6 +130,17 @@ func New(clock clock.Clock) *Limiter {
 // key pair. If every bucket has a token, one token is consumed from each. If
 // any bucket is empty, nothing is consumed and no bucket state is mutated.
 func (l *Limiter) Check(checks []Check) Decision {
+	return l.evaluate(checks, true)
+}
+
+// Peek evaluates the same all-or-nothing decision as Check without consuming a
+// token from any bucket or creating a missing bucket. It is used for the
+// pre-auth IP check.
+func (l *Limiter) Peek(checks []Check) Decision {
+	return l.evaluate(checks, false)
+}
+
+func (l *Limiter) evaluate(checks []Check, consume bool) Decision {
 	if len(checks) == 0 {
 		return Decision{Allowed: true}
 	}
@@ -162,13 +175,13 @@ func (l *Limiter) Check(checks []Check) Decision {
 
 	for i := range staged {
 		if staged[i].state.tokens < 1-1e-9 {
-			selected := selectRejected(staged)
+			selected := selectRejectedBucket(staged)
 			return Decision{
 				Allowed:           false,
 				Limit:             selected.check.Rule.Capacity,
 				Remaining:         0,
 				ResetSeconds:      ceilWholeSeconds(secondsUntilFull(&selected.state)),
-				RetryAfterSeconds: ceilWholeSeconds(secondsUntilToken(&selected.state)),
+				RetryAfterSeconds: ceilWholeSeconds(longestEmptyWait(staged)),
 			}
 		}
 	}
@@ -178,10 +191,14 @@ func (l *Limiter) Check(checks []Check) Decision {
 		if staged[i].state.tokens < 0 {
 			staged[i].state.tokens = 0
 		}
-		state := staged[i].state
-		l.buckets[staged[i].key] = &state
 	}
-	selected := selectAllowed(staged)
+	if consume {
+		for i := range staged {
+			state := staged[i].state
+			l.buckets[staged[i].key] = &state
+		}
+	}
+	selected := selectAllowedBucket(staged)
 	return Decision{
 		Allowed:      true,
 		Limit:        selected.check.Rule.Capacity,
@@ -190,7 +207,7 @@ func (l *Limiter) Check(checks []Check) Decision {
 	}
 }
 
-func selectAllowed(staged []stagedBucket) stagedBucket {
+func selectAllowedBucket(staged []stagedBucket) stagedBucket {
 	best := 0
 	for i := 1; i < len(staged); i++ {
 		if betterFillRatio(&staged[i], &staged[best]) {
@@ -200,23 +217,43 @@ func selectAllowed(staged []stagedBucket) stagedBucket {
 	return staged[best]
 }
 
-func selectRejected(staged []stagedBucket) stagedBucket {
+func selectRejectedBucket(staged []stagedBucket) stagedBucket {
 	best := -1
 	for i := range staged {
 		if staged[i].state.tokens >= 1-1e-9 {
 			continue
 		}
-		if best == -1 {
-			best = i
-			continue
-		}
-		waitI := secondsUntilToken(&staged[i].state)
-		waitBest := secondsUntilToken(&staged[best].state)
-		if waitI > waitBest || (waitI == waitBest && betterFillRatio(&staged[i], &staged[best])) {
+		if best == -1 || rejectedBucketBetter(&staged[i], &staged[best]) {
 			best = i
 		}
 	}
+	if best == -1 {
+		// evaluate only calls this when at least one bucket is empty.
+		return staged[0]
+	}
 	return staged[best]
+}
+
+func rejectedBucketBetter(a, b *stagedBucket) bool {
+	waitA := secondsUntilToken(&a.state)
+	waitB := secondsUntilToken(&b.state)
+	if waitA != waitB {
+		return waitA > waitB
+	}
+	return betterFillRatio(a, b)
+}
+
+func longestEmptyWait(staged []stagedBucket) float64 {
+	longest := 0.0
+	for i := range staged {
+		if staged[i].state.tokens >= 1-1e-9 {
+			continue
+		}
+		if wait := secondsUntilToken(&staged[i].state); wait > longest {
+			longest = wait
+		}
+	}
+	return longest
 }
 
 func betterFillRatio(a, b *stagedBucket) bool {

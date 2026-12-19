@@ -36,6 +36,7 @@ func main() {
 		Clock:        clock.System{},
 		ConfigSource: source,
 		Logger:       logger,
+		Validator:    gateway.StubValidator{},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

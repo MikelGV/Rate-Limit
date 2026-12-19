@@ -1,5 +1,11 @@
 # Example local gateway config. Polled every 2 seconds.
 trusted_proxies: []
+
+# Source CIDRs that skip rules on the ip identity key only. User and API-key
+# rules still apply to allowlisted requests.
+ip_allowlist:
+  - 10.0.0.0/8
+
 rules:
   - id: login-burst
     identity: ip
@@ -8,3 +14,19 @@ rules:
     scope: local
     endpoints:
       - exact: /login
+
+  - id: user-burst
+    identity: user
+    capacity: 20
+    refill_rate: 2
+    scope: local
+    endpoints:
+      - prefix: /api
+
+  - id: api-key-burst
+    identity: apikey
+    capacity: 50
+    refill_rate: 5
+    scope: local
+    endpoints:
+      - prefix: /api

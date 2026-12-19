@@ -27,12 +27,18 @@ type testSystem struct {
 
 func newTestSystem(t *testing.T, yamlConfig string, trustedProxies ...string) *testSystem {
 	t.Helper()
+	return newTestSystemWithValidator(t, yamlConfig, nil)
+}
+
+func newTestSystemWithValidator(t *testing.T, yamlConfig string, validator gateway.Validator) *testSystem {
+	t.Helper()
 	clk := newFakeClock(time.Unix(1_700_000_000, 0).UTC())
 	src := &memorySource{contents: []byte(yamlConfig)}
 	gw := gateway.New(gateway.Options{
 		Clock:        clk,
 		ConfigSource: src.Read,
 		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Validator:    validator,
 	})
 	sys := &testSystem{t: t, clock: clk, source: src, gateway: gw}
 	sys.handler = gw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -41,6 +47,26 @@ func newTestSystem(t *testing.T, yamlConfig string, trustedProxies ...string) *t
 		_, _ = w.Write([]byte("upstream"))
 	}))
 	return sys
+}
+
+type recordingValidator struct {
+	mu          sync.Mutex
+	calls       int
+	credentials gateway.Credentials
+	err         error
+}
+
+func (v *recordingValidator) Validate(*http.Request) (gateway.Credentials, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.calls++
+	return v.credentials, v.err
+}
+
+func (v *recordingValidator) callCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.calls
 }
 
 func (s *testSystem) request(method, target, remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
@@ -546,5 +572,398 @@ rules:
 	}
 	if rec := sys.requestFrom("203.0.113.8", "/login"); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("exact matcher should share bucket across queries, got %d", rec.Code)
+	}
+}
+
+func TestAuthenticatedRequestWithAPIKeyUsesAllThreeIdentityKeys(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+  - id: apikey-rule
+    identity: apikey
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+`)
+	authenticated := map[string]string{
+		"Authorization": "Bearer alice",
+		"X-API-Key":     "key-1",
+	}
+
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", authenticated); rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Only the IP bucket refills within a second, so the user and API-key
+	// buckets stay empty and can prove each identity key was attached.
+	sys.advance(time.Second)
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", authenticated); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("same user and key status = %d, want 429 (user or apikey bucket empty)", rec.Code)
+	}
+
+	sys.advance(time.Second)
+	differentKey := map[string]string{"Authorization": "Bearer alice", "X-API-Key": "key-2"}
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", differentKey); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("same user with a new key status = %d, want 429 (user bucket empty)", rec.Code)
+	}
+
+	sys.advance(time.Second)
+	differentUser := map[string]string{"Authorization": "Bearer bob", "X-API-Key": "key-1"}
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", differentUser); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("new user with the same key status = %d, want 429 (apikey bucket empty)", rec.Code)
+	}
+}
+
+func TestUnauthenticatedRequestUsesOnlyTheIPIdentityKey(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 2
+    refill_rate: 1
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+  - id: apikey-rule
+    identity: apikey
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+`)
+
+	// Two unauthenticated requests fit the IP bucket. If user or API-key rules
+	// were applied without credentials, their single-token buckets would reject
+	// the second request.
+	for i := 0; i < 2; i++ {
+		rec := sys.requestFrom("203.0.113.7", "/resource")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unauthenticated request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	if got := sys.requestFrom("203.0.113.7", "/resource").Code; got != http.StatusTooManyRequests {
+		t.Fatalf("third unauthenticated request status = %d, want 429 from the IP rule", got)
+	}
+}
+
+func TestPreAuthIPCheckRejectsBeforeCredentialValidation(t *testing.T) {
+	validator := &recordingValidator{credentials: gateway.Credentials{User: "alice", APIKey: "key-1"}}
+	sys := newTestSystemWithValidator(t, `
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 10
+    refill_rate: 1
+    scope: local
+`, validator)
+	headers := map[string]string{"Authorization": "Bearer alice", "X-API-Key": "key-1"}
+
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers); rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec.Code)
+	}
+	rejected := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers)
+	if rejected.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429 from the pre-auth IP check", rejected.Code)
+	}
+	if got := validator.callCount(); got != 1 {
+		t.Fatalf("validator calls = %d, want 1; the pre-auth rejection must not validate credentials", got)
+	}
+}
+
+func TestPostAuthRejectionConsumesNoIPToken(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 2
+    refill_rate: 0.001
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 1
+    refill_rate: 1000
+    scope: local
+`)
+	headers := map[string]string{"Authorization": "Bearer alice"}
+
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers); rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec.Code)
+	}
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429 from the empty user bucket", rec.Code)
+	}
+
+	// The user bucket refills in 1ms. The IP bucket still has its token only if
+	// the post-auth rejection did not consume one.
+	sys.advance(time.Millisecond)
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers); rec.Code != http.StatusOK {
+		t.Fatalf("third request status = %d, want 200; a rejected request consumed an IP token", rec.Code)
+	}
+}
+
+func TestCredentialValidationFailureConsumesNoIPToken(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 1
+    refill_rate: 1
+    scope: local
+`)
+
+	invalid := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", map[string]string{"Authorization": "Basic abc"})
+	if invalid.Code != http.StatusUnauthorized {
+		t.Fatalf("invalid credentials status = %d, want 401", invalid.Code)
+	}
+	if got := invalid.Header().Get("RateLimit-Limit"); got != "" {
+		t.Errorf("401 RateLimit-Limit = %q, want empty", got)
+	}
+
+	// The IP bucket is still full, so an unauthenticated request is admitted and
+	// consumes its only token.
+	allowed := sys.requestFrom("203.0.113.7", "/resource")
+	if allowed.Code != http.StatusOK {
+		t.Fatalf("unauthenticated request status = %d, want 200; validation failure consumed an IP token", allowed.Code)
+	}
+	if got := allowed.Header().Get("RateLimit-Remaining"); got != "0" {
+		t.Errorf("RateLimit-Remaining = %q, want 0", got)
+	}
+}
+
+func TestIPAllowlistExemptsIPRulesOnly(t *testing.T) {
+	sys := newTestSystem(t, `
+ip_allowlist:
+  - 10.0.0.0/8
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 2
+    refill_rate: 1
+    scope: local
+`)
+	headers := map[string]string{"Authorization": "Bearer alice"}
+
+	first := sys.request(http.MethodGet, "/resource", "10.0.0.5:1234", headers)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first allowlisted request status = %d, want 200", first.Code)
+	}
+	if got := first.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Fatalf("allowlisted RateLimit-Limit = %q, want 2 from the user rule; the IP rule must be omitted", got)
+	}
+	if got := first.Header().Get("RateLimit-Remaining"); got != "1" {
+		t.Errorf("allowlisted RateLimit-Remaining = %q, want 1", got)
+	}
+
+	if rec := sys.request(http.MethodGet, "/resource", "10.0.0.6:1234", headers); rec.Code != http.StatusOK {
+		t.Fatalf("second allowlisted request status = %d, want 200", rec.Code)
+	}
+	if rec := sys.request(http.MethodGet, "/resource", "10.0.0.7:1234", headers); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("third allowlisted request status = %d, want 429 from the user rule", rec.Code)
+	}
+
+	// A non-allowlisted source still enforces both rules, and the IP bucket is
+	// the smaller one, so its values are selected.
+	other := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", map[string]string{"Authorization": "Bearer bob"})
+	if other.Code != http.StatusOK {
+		t.Fatalf("non-allowlisted request status = %d, want 200", other.Code)
+	}
+	if got := other.Header().Get("RateLimit-Limit"); got != "1" {
+		t.Errorf("non-allowlisted RateLimit-Limit = %q, want 1 from the IP rule", got)
+	}
+}
+
+func TestAllowlistedIPOnlyRequestPassesWithoutHeaders(t *testing.T) {
+	sys := newTestSystem(t, `
+ip_allowlist:
+  - 10.0.0.0/8
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+`)
+
+	allowlisted := sys.requestFrom("10.0.0.5", "/login")
+	if allowlisted.Code != http.StatusOK {
+		t.Fatalf("allowlisted request status = %d, want 200", allowlisted.Code)
+	}
+	if got := allowlisted.Header().Get("RateLimit-Limit"); got != "" {
+		t.Errorf("allowlisted RateLimit-Limit = %q, want empty", got)
+	}
+
+	nonAllowlisted := sys.requestFrom("203.0.113.7", "/login")
+	if nonAllowlisted.Code != http.StatusOK {
+		t.Fatalf("non-allowlisted request status = %d, want 200", nonAllowlisted.Code)
+	}
+	if got := nonAllowlisted.Header().Get("RateLimit-Limit"); got != "1" {
+		t.Errorf("non-allowlisted RateLimit-Limit = %q, want 1", got)
+	}
+}
+
+func TestAllowedHeadersUseTheSelectedBucket(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: user-rule
+    identity: user
+    capacity: 10
+    refill_rate: 1
+    scope: local
+  - id: apikey-rule
+    identity: apikey
+    capacity: 2
+    refill_rate: 1
+    scope: local
+`)
+	rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", map[string]string{
+		"Authorization": "Bearer alice",
+		"X-API-Key":     "key-1",
+	})
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Errorf("RateLimit-Limit = %q, want 2 from the tightest bucket", got)
+	}
+	if got := rec.Header().Get("RateLimit-Remaining"); got != "1" {
+		t.Errorf("RateLimit-Remaining = %q, want 1", got)
+	}
+	if got := rec.Header().Get("RateLimit-Reset"); got != "1" {
+		t.Errorf("RateLimit-Reset = %q, want 1", got)
+	}
+}
+
+func TestRejectedHeadersDescribeTheLongestWaitingEmptyBucket(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: user-rule
+    identity: user
+    capacity: 2
+    refill_rate: 1
+    scope: local
+  - id: apikey-rule
+    identity: apikey
+    capacity: 2
+    refill_rate: 0.5
+    scope: local
+`)
+	headers := map[string]string{"Authorization": "Bearer alice", "X-API-Key": "key-1"}
+
+	for i := 0; i < 2; i++ {
+		if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers); rec.Code != http.StatusOK {
+			t.Fatalf("request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+
+	rejected := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers)
+	if rejected.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", rejected.Code)
+	}
+	if got := rejected.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Errorf("RateLimit-Limit = %q, want 2", got)
+	}
+	if got := rejected.Header().Get("RateLimit-Remaining"); got != "0" {
+		t.Errorf("RateLimit-Remaining = %q, want 0", got)
+	}
+	if got := rejected.Header().Get("RateLimit-Reset"); got != "4" {
+		t.Errorf("RateLimit-Reset = %q, want 4", got)
+	}
+	if got := rejected.Header().Get("Retry-After"); got != "2" {
+		t.Errorf("Retry-After = %q, want 2", got)
+	}
+}
+
+func TestAPIKeyAloneProducesAllThreeIdentityKeys(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 10
+    refill_rate: 1
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+  - id: apikey-rule
+    identity: apikey
+    capacity: 1
+    refill_rate: 1000
+    scope: local
+`)
+	headers := map[string]string{"X-API-Key": "key-1"}
+
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers); rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec.Code)
+	}
+	// The API-key bucket refills in 1ms while the derived user bucket does not.
+	sys.advance(time.Millisecond)
+	if rec := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429 from the derived user bucket", rec.Code)
+	}
+}
+
+func TestIPAllowlistStillEnforcesAPIKeyRules(t *testing.T) {
+	sys := newTestSystem(t, `
+ip_allowlist:
+  - 10.0.0.0/8
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+  - id: apikey-rule
+    identity: apikey
+    capacity: 2
+    refill_rate: 1
+    scope: local
+`)
+	headers := map[string]string{"X-API-Key": "key-1"}
+
+	first := sys.request(http.MethodGet, "/resource", "10.0.0.5:1234", headers)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first allowlisted request status = %d, want 200", first.Code)
+	}
+	if got := first.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Fatalf("allowlisted RateLimit-Limit = %q, want 2 from the API-key rule; the IP rule must be omitted", got)
+	}
+	if got := first.Header().Get("RateLimit-Remaining"); got != "1" {
+		t.Errorf("allowlisted RateLimit-Remaining = %q, want 1", got)
+	}
+
+	if rec := sys.request(http.MethodGet, "/resource", "10.0.0.6:1234", headers); rec.Code != http.StatusOK {
+		t.Fatalf("second allowlisted request status = %d, want 200", rec.Code)
+	}
+	if rec := sys.request(http.MethodGet, "/resource", "10.0.0.7:1234", headers); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("third allowlisted request status = %d, want 429 from the API-key rule", rec.Code)
 	}
 }
