@@ -1,0 +1,74 @@
+package config
+
+import (
+	"net/netip"
+	"testing"
+
+	"github.com/MikelGV/Rate-Limit/internal/limiter"
+)
+
+func TestParseAcceptsAllIdentityTypesAndIPAllowlist(t *testing.T) {
+	snapshot, err := Parse([]byte(`
+ip_allowlist:
+  - 10.0.0.0/8
+  - 192.0.2.10
+rules:
+  - id: by-user
+    identity: user
+    capacity: 1
+    refill_rate: 1
+  - id: by-ip
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+  - id: by-apikey
+    identity: apikey
+    capacity: 1
+    refill_rate: 1
+`))
+	if err != nil {
+		t.Fatalf("Parse returned error: %v", err)
+	}
+	if len(snapshot.Rules) != 3 {
+		t.Fatalf("rules = %d, want 3", len(snapshot.Rules))
+	}
+	wantIdentities := []limiter.IdentityType{limiter.IdentityUser, limiter.IdentityIP, limiter.IdentityAPIKey}
+	for i, want := range wantIdentities {
+		if got := snapshot.Rules[i].IdentityType; got != want {
+			t.Errorf("rules[%d].IdentityType = %q, want %q", i, got, want)
+		}
+	}
+	if len(snapshot.IPAllowlist) != 2 {
+		t.Fatalf("IPAllowlist = %d entries, want 2", len(snapshot.IPAllowlist))
+	}
+	if got, want := snapshot.IPAllowlist[0], netip.MustParsePrefix("10.0.0.0/8"); got != want {
+		t.Errorf("IPAllowlist[0] = %v, want %v", got, want)
+	}
+	if got, want := snapshot.IPAllowlist[1], netip.MustParsePrefix("192.0.2.10/32"); got != want {
+		t.Errorf("IPAllowlist[1] = %v, want %v", got, want)
+	}
+}
+
+func TestParseRejectsUnknownIdentity(t *testing.T) {
+	_, err := Parse([]byte(`
+rules:
+  - id: bad
+    identity: cookie
+    capacity: 1
+    refill_rate: 1
+`))
+	if err == nil {
+		t.Fatal("Parse returned nil error for unknown identity")
+	}
+}
+
+func TestParseRejectsInvalidIPAllowlistEntry(t *testing.T) {
+	_, err := Parse([]byte(`
+ip_allowlist:
+  - not-a-cidr
+rules: []
+`))
+	if err == nil {
+		t.Fatal("Parse returned nil error for invalid ip_allowlist entry")
+	}
+}

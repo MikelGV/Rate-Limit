@@ -17,11 +17,13 @@ import (
 // Snapshot is a validated, immutable view of the local YAML config.
 type Snapshot struct {
 	TrustedProxies []netip.Prefix
+	IPAllowlist    []netip.Prefix
 	Rules          []limiter.Rule
 }
 
 type rawConfig struct {
 	TrustedProxies []string  `yaml:"trusted_proxies"`
+	IPAllowlist    []string  `yaml:"ip_allowlist"`
 	Rules          []rawRule `yaml:"rules"`
 }
 
@@ -54,11 +56,18 @@ func Parse(data []byte) (*Snapshot, error) {
 
 	snapshot := &Snapshot{}
 	for _, proxy := range raw.TrustedProxies {
-		prefix, err := parseProxy(proxy)
+		prefix, err := parseIPOrCIDR(proxy)
 		if err != nil {
 			return nil, fmt.Errorf("trusted_proxies: %w", err)
 		}
 		snapshot.TrustedProxies = append(snapshot.TrustedProxies, prefix)
+	}
+	for _, entry := range raw.IPAllowlist {
+		prefix, err := parseIPOrCIDR(entry)
+		if err != nil {
+			return nil, fmt.Errorf("ip_allowlist: %w", err)
+		}
+		snapshot.IPAllowlist = append(snapshot.IPAllowlist, prefix)
 	}
 
 	seenIDs := make(map[string]struct{}, len(raw.Rules))
@@ -81,8 +90,10 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 		return limiter.Rule{}, errors.New("id is required")
 	}
 	identity := limiter.IdentityType(raw.Identity)
-	if identity != limiter.IdentityIP {
-		return limiter.Rule{}, fmt.Errorf("identity %q is not supported yet; only %q is supported", raw.Identity, limiter.IdentityIP)
+	switch identity {
+	case limiter.IdentityUser, limiter.IdentityIP, limiter.IdentityAPIKey:
+	default:
+		return limiter.Rule{}, fmt.Errorf("identity %q must be one of %q, %q, or %q", raw.Identity, limiter.IdentityUser, limiter.IdentityIP, limiter.IdentityAPIKey)
 	}
 	if raw.Capacity <= 0 {
 		return limiter.Rule{}, fmt.Errorf("capacity must be positive, got %d", raw.Capacity)
@@ -138,7 +149,7 @@ func compileEndpoint(raw rawEndpoint) (limiter.EndpointMatcher, error) {
 	return limiter.EndpointMatcher{Prefix: normalized}, nil
 }
 
-func parseProxy(value string) (netip.Prefix, error) {
+func parseIPOrCIDR(value string) (netip.Prefix, error) {
 	value = strings.TrimSpace(value)
 	if strings.Contains(value, "/") {
 		prefix, err := netip.ParsePrefix(value)

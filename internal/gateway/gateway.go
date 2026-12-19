@@ -21,21 +21,24 @@ import (
 // ConfigPollInterval is how often the gateway re-reads the local YAML config.
 const ConfigPollInterval = 2 * time.Second
 
-// Options wires the gateway to its clock, config source, and logger.
+// Options wires the gateway to its clock, config source, logger, and credential
+// validator.
 type Options struct {
 	Clock        clock.Clock
 	ConfigSource func() ([]byte, error)
 	Logger       *slog.Logger
+	Validator    Validator
 }
 
 // Gateway is the assembled HTTP gateway: config reload, identity extraction,
 // rate-limit checks, and pass-through to the next handler.
 type Gateway struct {
-	clock    clock.Clock
-	source   func() ([]byte, error)
-	logger   *slog.Logger
-	limiter  *limiter.Limiter
-	snapshot atomic.Pointer[config.Snapshot]
+	clock     clock.Clock
+	source    func() ([]byte, error)
+	logger    *slog.Logger
+	validator Validator
+	limiter   *limiter.Limiter
+	snapshot  atomic.Pointer[config.Snapshot]
 
 	pollMu   sync.Mutex
 	lastPoll time.Time
@@ -52,11 +55,16 @@ func New(opts Options) *Gateway {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	validator := opts.Validator
+	if validator == nil {
+		validator = StubValidator{}
+	}
 	g := &Gateway{
-		clock:   clk,
-		source:  opts.ConfigSource,
-		logger:  logger,
-		limiter: limiter.New(clk),
+		clock:     clk,
+		source:    opts.ConfigSource,
+		logger:    logger,
+		validator: validator,
+		limiter:   limiter.New(clk),
 	}
 	g.snapshot.Store(&config.Snapshot{})
 	g.lastPoll = clk.Now()
@@ -120,43 +128,101 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 
 		applicable := make([]limiter.Rule, 0, len(snapshot.Rules))
 		for _, rule := range snapshot.Rules {
-			if rule.IdentityType == limiter.IdentityIP && rule.MatchesPath(normalizedPath) {
-				applicable = append(applicable, rule)
+			if !rule.MatchesPath(normalizedPath) {
+				continue
 			}
+			applicable = append(applicable, rule)
 		}
 		if len(applicable) == 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		addr, ok := extractClientIP(r, snapshot.TrustedProxies)
-		if !ok {
-			next.ServeHTTP(w, r)
+		addr, hasAddr := extractClientIP(r, snapshot.TrustedProxies)
+		allowlisted := hasAddr && containsAddr(addr, snapshot.IPAllowlist)
+		ipKey := ""
+		if hasAddr {
+			ipKey = ipIdentityKey(addr)
+		}
+
+		// The pre-auth check protects credential validation without consuming
+		// tokens, so a later post-auth rejection cannot spend an IP token.
+		preAuth := make([]limiter.Check, 0, len(applicable))
+		if hasAddr && !allowlisted {
+			for _, rule := range applicable {
+				if rule.IdentityType == limiter.IdentityIP {
+					preAuth = append(preAuth, limiter.Check{Rule: rule, IdentityKey: ipKey})
+				}
+			}
+		}
+		if len(preAuth) > 0 {
+			decision := g.limiter.Peek(preAuth)
+			if !decision.Allowed {
+				writeRateLimited(w, decision)
+				return
+			}
+		}
+
+		credentials, err := g.validator.Validate(r)
+		if err != nil {
+			writeUnauthorized(w)
 			return
 		}
-		identityKey := ipIdentityKey(addr)
 
 		checks := make([]limiter.Check, 0, len(applicable))
 		for _, rule := range applicable {
-			checks = append(checks, limiter.Check{Rule: rule, IdentityKey: identityKey})
+			switch rule.IdentityType {
+			case limiter.IdentityIP:
+				if !hasAddr || allowlisted {
+					continue
+				}
+				checks = append(checks, limiter.Check{Rule: rule, IdentityKey: ipKey})
+			case limiter.IdentityUser:
+				if credentials.User == "" {
+					continue
+				}
+				checks = append(checks, limiter.Check{Rule: rule, IdentityKey: userIdentityKey(credentials.User)})
+			case limiter.IdentityAPIKey:
+				if credentials.APIKey == "" {
+					continue
+				}
+				checks = append(checks, limiter.Check{Rule: rule, IdentityKey: apiKeyIdentityKey(credentials.APIKey)})
+			}
 		}
-		decision := g.limiter.Check(checks)
-
-		header := w.Header()
-		header.Set("RateLimit-Limit", strconv.Itoa(decision.Limit))
-		header.Set("RateLimit-Remaining", strconv.Itoa(decision.Remaining))
-		header.Set("RateLimit-Reset", strconv.Itoa(decision.ResetSeconds))
-
-		if !decision.Allowed {
-			header.Set("Content-Type", "application/json")
-			header.Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = fmt.Fprintf(w, `{"error":"rate_limited","retry_after":%d}`, decision.RetryAfterSeconds)
+		if len(checks) == 0 {
+			next.ServeHTTP(w, r)
 			return
 		}
 
+		decision := g.limiter.Check(checks)
+		if !decision.Allowed {
+			writeRateLimited(w, decision)
+			return
+		}
+		writeRateLimitHeaders(w.Header(), decision)
 		next.ServeHTTP(w, r)
 	})
+}
+
+func writeRateLimitHeaders(header http.Header, decision limiter.Decision) {
+	header.Set("RateLimit-Limit", strconv.Itoa(decision.Limit))
+	header.Set("RateLimit-Remaining", strconv.Itoa(decision.Remaining))
+	header.Set("RateLimit-Reset", strconv.Itoa(decision.ResetSeconds))
+}
+
+func writeRateLimited(w http.ResponseWriter, decision limiter.Decision) {
+	header := w.Header()
+	writeRateLimitHeaders(header, decision)
+	header.Set("Content-Type", "application/json")
+	header.Set("Retry-After", strconv.Itoa(decision.RetryAfterSeconds))
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = fmt.Fprintf(w, `{"error":"rate_limited","retry_after":%d}`, decision.RetryAfterSeconds)
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusUnauthorized)
+	_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 }
 
 func extractClientIP(r *http.Request, trustedProxies []netip.Prefix) (netip.Addr, bool) {
@@ -204,7 +270,11 @@ func parseAddr(value string) (netip.Addr, bool) {
 }
 
 func isTrustedProxy(addr netip.Addr, trusted []netip.Prefix) bool {
-	for _, prefix := range trusted {
+	return containsAddr(addr, trusted)
+}
+
+func containsAddr(addr netip.Addr, prefixes []netip.Prefix) bool {
+	for _, prefix := range prefixes {
 		if prefix.Contains(addr) {
 			return true
 		}
@@ -216,7 +286,19 @@ func ipIdentityKey(addr netip.Addr) string {
 	addr = addr.Unmap()
 	if addr.Is6() {
 		prefix := netip.PrefixFrom(addr, 64).Masked()
-		return string(limiter.IdentityIP) + ":" + prefix.String()
+		return identityKey(limiter.IdentityIP, prefix.String())
 	}
-	return string(limiter.IdentityIP) + ":" + addr.String()
+	return identityKey(limiter.IdentityIP, addr.String())
+}
+
+func userIdentityKey(user string) string {
+	return identityKey(limiter.IdentityUser, user)
+}
+
+func apiKeyIdentityKey(apiKey string) string {
+	return identityKey(limiter.IdentityAPIKey, apiKey)
+}
+
+func identityKey(identityType limiter.IdentityType, value string) string {
+	return string(identityType) + ":" + value
 }
