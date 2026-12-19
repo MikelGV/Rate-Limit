@@ -80,8 +80,9 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 	if strings.TrimSpace(raw.ID) == "" {
 		return limiter.Rule{}, errors.New("id is required")
 	}
-	if raw.Identity != "ip" {
-		return limiter.Rule{}, fmt.Errorf("identity %q is not supported yet; only \"ip\" is supported", raw.Identity)
+	identity := limiter.IdentityType(raw.Identity)
+	if identity != limiter.IdentityIP {
+		return limiter.Rule{}, fmt.Errorf("identity %q is not supported yet; only %q is supported", raw.Identity, limiter.IdentityIP)
 	}
 	if raw.Capacity <= 0 {
 		return limiter.Rule{}, fmt.Errorf("capacity must be positive, got %d", raw.Capacity)
@@ -89,17 +90,17 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 	if math.IsNaN(raw.RefillRate) || math.IsInf(raw.RefillRate, 0) || raw.RefillRate <= 0 {
 		return limiter.Rule{}, fmt.Errorf("refill_rate must be a positive number, got %v", raw.RefillRate)
 	}
-	scope := raw.Scope
+	scope := limiter.Scope(raw.Scope)
 	if scope == "" {
-		scope = "local"
+		scope = limiter.ScopeLocal
 	}
-	if scope != "local" {
-		return limiter.Rule{}, fmt.Errorf("scope %q is not supported yet; only \"local\" is supported", scope)
+	if scope != limiter.ScopeLocal {
+		return limiter.Rule{}, fmt.Errorf("scope %q is not supported yet; only %q is supported", raw.Scope, limiter.ScopeLocal)
 	}
 
 	rule := limiter.Rule{
 		ID:           raw.ID,
-		IdentityType: raw.Identity,
+		IdentityType: identity,
 		Capacity:     raw.Capacity,
 		RefillRate:   raw.RefillRate,
 		Scope:        scope,

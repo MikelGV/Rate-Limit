@@ -6,12 +6,24 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/MikelGV/Rate-Limit/internal/clock"
 )
 
-// Clock is the injected time source for lazy bucket refill.
-type Clock interface {
-	Now() time.Time
-}
+// IdentityType is the category of an identity extracted from a request.
+type IdentityType string
+
+const (
+	IdentityIP IdentityType = "ip"
+)
+
+// Scope is whether a rule is enforced independently per instance or shared
+// across instances by the control plane.
+type Scope string
+
+const (
+	ScopeLocal Scope = "local"
+)
 
 // EndpointMatcher matches a normalized request path exactly or by path prefix.
 type EndpointMatcher struct {
@@ -33,10 +45,10 @@ func (m EndpointMatcher) Matches(normalizedPath string) bool {
 // Rule is a configured limit with its bucket parameters and endpoint scope.
 type Rule struct {
 	ID           string
-	IdentityType string
+	IdentityType IdentityType
 	Capacity     int
 	RefillRate   float64 // tokens per second
-	Scope        string
+	Scope        Scope
 	Endpoints    []EndpointMatcher
 }
 
@@ -91,15 +103,21 @@ type bucket struct {
 	lastRefill time.Time
 }
 
+type stagedBucket struct {
+	check Check
+	key   bucketKey
+	state bucket
+}
+
 // Limiter is the pure in-memory token-bucket core. It has no I/O and takes
 // all time from the injected clock.
 type Limiter struct {
-	clock   Clock
+	clock   clock.Clock
 	mu      sync.Mutex
 	buckets map[bucketKey]*bucket
 }
 
-func New(clock Clock) *Limiter {
+func New(clock clock.Clock) *Limiter {
 	return &Limiter{
 		clock:   clock,
 		buckets: make(map[bucketKey]*bucket),
@@ -108,7 +126,7 @@ func New(clock Clock) *Limiter {
 
 // Check applies one all-or-nothing check across every supplied rule/identity
 // key pair. If every bucket has a token, one token is consumed from each. If
-// any bucket is empty, nothing is consumed and the request is rejected.
+// any bucket is empty, nothing is consumed and no bucket state is mutated.
 func (l *Limiter) Check(checks []Check) Decision {
 	if len(checks) == 0 {
 		return Decision{Allowed: true}
@@ -118,109 +136,96 @@ func (l *Limiter) Check(checks []Check) Decision {
 	defer l.mu.Unlock()
 
 	now := l.clock.Now()
-	buckets := make([]*bucket, len(checks))
+	staged := make([]stagedBucket, len(checks))
 	for i, check := range checks {
 		key := bucketKey{ruleID: check.Rule.ID, identityKey: check.IdentityKey}
-		b := l.buckets[key]
 		capacity := float64(check.Rule.Capacity)
-		if b == nil {
-			b = &bucket{
+		var state bucket
+		if existing := l.buckets[key]; existing == nil {
+			state = bucket{
 				tokens:     capacity,
 				capacity:   capacity,
 				refillRate: check.Rule.RefillRate,
 				lastRefill: now,
 			}
-			l.buckets[key] = b
 		} else {
-			refill(b, now)
-			b.capacity = capacity
-			if b.tokens > b.capacity {
-				b.tokens = b.capacity
+			state = *existing
+			refill(&state, now)
+			state.capacity = capacity
+			if state.tokens > state.capacity {
+				state.tokens = state.capacity
 			}
-			b.refillRate = check.Rule.RefillRate
+			state.refillRate = check.Rule.RefillRate
 		}
-		buckets[i] = b
+		staged[i] = stagedBucket{check: check, key: key, state: state}
 	}
 
-	allowed := true
-	for _, b := range buckets {
-		if b.tokens < 1-1e-9 {
-			allowed = false
-			break
-		}
-	}
-
-	if allowed {
-		for _, b := range buckets {
-			b.tokens -= 1
-			if b.tokens < 0 {
-				b.tokens = 0
+	for i := range staged {
+		if staged[i].state.tokens < 1-1e-9 {
+			selected := selectRejected(staged)
+			return Decision{
+				Allowed:           false,
+				Limit:             selected.check.Rule.Capacity,
+				Remaining:         0,
+				ResetSeconds:      ceilWholeSeconds(secondsUntilFull(&selected.state)),
+				RetryAfterSeconds: ceilWholeSeconds(secondsUntilToken(&selected.state)),
 			}
 		}
-		selected := selectAllowed(checks, buckets)
-		return Decision{
-			Allowed:      true,
-			Limit:        selected.rule.Capacity,
-			Remaining:    floorTokens(selected.bucket.tokens),
-			ResetSeconds: ceilWholeSeconds(secondsUntilFull(selected.bucket)),
-		}
 	}
 
-	selected := selectRejected(checks, buckets)
+	for i := range staged {
+		staged[i].state.tokens -= 1
+		if staged[i].state.tokens < 0 {
+			staged[i].state.tokens = 0
+		}
+		state := staged[i].state
+		l.buckets[staged[i].key] = &state
+	}
+	selected := selectAllowed(staged)
 	return Decision{
-		Allowed:           false,
-		Limit:             selected.rule.Capacity,
-		Remaining:         0,
-		ResetSeconds:      ceilWholeSeconds(secondsUntilFull(selected.bucket)),
-		RetryAfterSeconds: ceilWholeSeconds(secondsUntilToken(selected.bucket)),
+		Allowed:      true,
+		Limit:        selected.check.Rule.Capacity,
+		Remaining:    floorTokens(selected.state.tokens),
+		ResetSeconds: ceilWholeSeconds(secondsUntilFull(&selected.state)),
 	}
 }
 
-type selectedBucket struct {
-	rule   Rule
-	bucket *bucket
+func selectAllowed(staged []stagedBucket) stagedBucket {
+	best := 0
+	for i := 1; i < len(staged); i++ {
+		if betterFillRatio(&staged[i], &staged[best]) {
+			best = i
+		}
+	}
+	return staged[best]
 }
 
-func selectAllowed(checks []Check, buckets []*bucket) selectedBucket {
-	idx := 0
-	for i := 1; i < len(buckets); i++ {
-		fi := fillRatio(buckets[i])
-		fBest := fillRatio(buckets[idx])
-		if fi < fBest || (fi == fBest && checks[i].Rule.ID < checks[idx].Rule.ID) {
-			idx = i
+func selectRejected(staged []stagedBucket) stagedBucket {
+	best := -1
+	for i := range staged {
+		if staged[i].state.tokens >= 1-1e-9 {
+			continue
+		}
+		if best == -1 {
+			best = i
+			continue
+		}
+		waitI := secondsUntilToken(&staged[i].state)
+		waitBest := secondsUntilToken(&staged[best].state)
+		if waitI > waitBest || (waitI == waitBest && betterFillRatio(&staged[i], &staged[best])) {
+			best = i
 		}
 	}
-	return selectedBucket{rule: checks[idx].Rule, bucket: buckets[idx]}
+	return staged[best]
 }
 
-func selectRejected(checks []Check, buckets []*bucket) selectedBucket {
-	idx := -1
-	for i, b := range buckets {
-		if b.tokens >= 1-1e-9 {
-			continue
-		}
-		if idx == -1 {
-			idx = i
-			continue
-		}
-		waitI := secondsUntilToken(b)
-		waitBest := secondsUntilToken(buckets[idx])
-		if waitI > waitBest {
-			idx = i
-			continue
-		}
-		if waitI == waitBest {
-			fi := fillRatio(b)
-			fBest := fillRatio(buckets[idx])
-			if fi < fBest || (fi == fBest && checks[i].Rule.ID < checks[idx].Rule.ID) {
-				idx = i
-			}
-		}
+func betterFillRatio(a, b *stagedBucket) bool {
+	fillA := fillRatio(&a.state)
+	fillB := fillRatio(&b.state)
+	if fillA != fillB {
+		return fillA < fillB
 	}
-	if idx == -1 {
-		idx = 0
-	}
-	return selectedBucket{rule: checks[idx].Rule, bucket: buckets[idx]}
+	return a.check.Rule.ID < b.check.Rule.ID
 }
 
 func refill(b *bucket, now time.Time) {

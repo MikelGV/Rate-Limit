@@ -63,12 +63,13 @@ func (s *testSystem) requestFrom(ip, target string) *httptest.ResponseRecorder {
 func (s *testSystem) reload(yamlConfig string) {
 	s.t.Helper()
 	s.source.set(yamlConfig)
-	s.gateway.PollConfig()
+	s.advance(2 * time.Second)
 }
 
 func (s *testSystem) advance(d time.Duration) {
 	s.t.Helper()
 	s.clock.Advance(d)
+	s.gateway.PollIfDue()
 }
 
 type fakeClock struct {
@@ -189,6 +190,38 @@ func TestRejectedRequestReturns429WithoutConsumingTokens(t *testing.T) {
 	rec = sys.requestFrom("203.0.113.7", "/login")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("after refill status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestConfigPolledEveryTwoSecondsAndSwapsAtomically(t *testing.T) {
+	sys := newTestSystem(t, singleRuleConfig)
+	sys.source.set(`
+rules:
+  - id: signup-burst
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+    endpoints:
+      - exact: /signup
+`)
+
+	// Just before the 2-second mark, the old config is still active.
+	sys.advance(1999 * time.Millisecond)
+	old := sys.requestFrom("203.0.113.7", "/login")
+	if old.Code != http.StatusOK || old.Header().Get("RateLimit-Limit") != "2" {
+		t.Fatalf("before poll: status=%d limit=%q, want 200 limit=2", old.Code, old.Header().Get("RateLimit-Limit"))
+	}
+
+	// Crossing the 2-second mark polls and swaps without restarting the gateway.
+	sys.advance(1 * time.Millisecond)
+	removed := sys.requestFrom("203.0.113.7", "/login")
+	if removed.Code != http.StatusOK || removed.Header().Get("RateLimit-Limit") != "" {
+		t.Fatalf("after poll /login: status=%d limit=%q, want 200 with no headers", removed.Code, removed.Header().Get("RateLimit-Limit"))
+	}
+	added := sys.requestFrom("203.0.113.7", "/signup")
+	if added.Code != http.StatusOK || added.Header().Get("RateLimit-Limit") != "1" {
+		t.Fatalf("after poll /signup: status=%d limit=%q, want 200 limit=1", added.Code, added.Header().Get("RateLimit-Limit"))
 	}
 }
 
@@ -439,12 +472,12 @@ rules:
   - id: tight
     identity: ip
     capacity: 1
-    refill_rate: 1
+    refill_rate: 1000
     scope: local
   - id: loose
     identity: ip
     capacity: 2
-    refill_rate: 1
+    refill_rate: 0.001
     scope: local
 `)
 
@@ -456,15 +489,9 @@ rules:
 		t.Fatalf("second status = %d, want 429", rec.Code)
 	}
 
-	sys.reload(`
-rules:
-  - id: loose
-    identity: ip
-    capacity: 2
-    refill_rate: 1
-    scope: local
-`)
-	// If the rejected request had consumed loose's last token, this would be 429.
+	// 1ms refills tight (fast) but not loose (slow). If the rejected request had
+	// consumed loose's last token, this request would be rejected by loose.
+	sys.advance(time.Millisecond)
 	rec := sys.requestFrom("203.0.113.7", "/resource")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("loose bucket token was consumed by a rejected request: status = %d", rec.Code)
