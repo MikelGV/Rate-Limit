@@ -28,3 +28,10 @@ Source CIDRs in `ip_allowlist` skip rules on the `ip` identity key only; `user` 
 - The config file is polled every 2 seconds. A valid reload swaps rules and `bucket_cap` atomically as one snapshot. An invalid reload is rejected and the last good config remains active; no partial rules or `bucket_cap` changes apply.
 - Missing or invalid config at startup leaves the gateway running with no rules and emits a structured `ERROR` log (`reason=config_unavailable` or `reason=invalid_config`) for alerting.
 - A limiter internal error fails open: the request passes to the upstream with no rate-limit headers, `gateway.Stats().FailOpenTotal` increments, and an `ERROR` log with `reason=limiter_error` is emitted.
+
+## Observability and privacy-safe logging
+
+- Metrics are exposed in Prometheus text format by `gateway.Metrics()` and `gateway.MetricsHandler()` (the gateway binary serves `/metrics` on `--metrics-listen`, default `:9090`). Metric labels are limited to `rule`, `outcome`, and fail-open `reason`; identity values are never labels.
+- Metrics include `ratelimit_decisions_total{rule,outcome}`, the `ratelimit_check_duration_seconds` histogram, `ratelimit_active_buckets`, `ratelimit_evictions_total`, `ratelimit_failopen_total{reason}`, `ratelimit_config_version`, and `ratelimit_config_reload_failures_total`.
+- Rejections emit sampled structured JSON logs with `rule_id`, `identity_type`, `endpoint`, and a truncated `key_token`. The sample rate is `rejection_log_sample_rate` in config (default `1`, all rejections). Raw IPs, user IDs, and API keys never appear in logs or metrics.
+- Key tokens are hex HMAC-SHA256 tokens of the identity key using the shared cluster secret (`cluster_secret` in config or `--cluster-secret` / `RATELIMIT_CLUSTER_SECRET`), so they are deterministic per secret and opaque. Logs only include the first 16 hex characters.

@@ -108,13 +108,17 @@ type Check struct {
 	IdentityKey string
 }
 
-// Decision is the externally observable outcome of a limiter check.
+// Decision is the externally observable outcome of a limiter check, plus the
+// selected rule/identity pair for internal observability. The selected values
+// are never written to client responses.
 type Decision struct {
-	Allowed           bool
-	Limit             int
-	Remaining         int
-	ResetSeconds      int
-	RetryAfterSeconds int
+	Allowed             bool
+	Limit               int
+	Remaining           int
+	ResetSeconds        int
+	RetryAfterSeconds   int
+	SelectedRuleID      string
+	SelectedIdentityKey string
 }
 
 type bucketKey struct {
@@ -234,11 +238,13 @@ func (l *Limiter) evaluate(checks []Check, consume bool, bucketCap int) (Decisio
 		if staged[i].state.tokens < 1-1e-9 {
 			selected := selectRejectedBucket(staged)
 			return Decision{
-				Allowed:           false,
-				Limit:             selected.check.Rule.Capacity,
-				Remaining:         0,
-				ResetSeconds:      ceilWholeSeconds(secondsUntilFull(&selected.state)),
-				RetryAfterSeconds: ceilWholeSeconds(longestEmptyWait(staged)),
+				Allowed:             false,
+				Limit:               selected.check.Rule.Capacity,
+				Remaining:           0,
+				ResetSeconds:        ceilWholeSeconds(secondsUntilFull(&selected.state)),
+				RetryAfterSeconds:   ceilWholeSeconds(longestEmptyWait(staged)),
+				SelectedRuleID:      selected.check.Rule.ID,
+				SelectedIdentityKey: selected.check.IdentityKey,
 			}, nil
 		}
 	}
@@ -269,10 +275,12 @@ func (l *Limiter) evaluate(checks []Check, consume bool, bucketCap int) (Decisio
 	}
 	selected := selectAllowedBucket(staged)
 	return Decision{
-		Allowed:      true,
-		Limit:        selected.check.Rule.Capacity,
-		Remaining:    floorTokens(selected.state.tokens),
-		ResetSeconds: ceilWholeSeconds(secondsUntilFull(&selected.state)),
+		Allowed:             true,
+		Limit:               selected.check.Rule.Capacity,
+		Remaining:           floorTokens(selected.state.tokens),
+		ResetSeconds:        ceilWholeSeconds(secondsUntilFull(&selected.state)),
+		SelectedRuleID:      selected.check.Rule.ID,
+		SelectedIdentityKey: selected.check.IdentityKey,
 	}, nil
 }
 
