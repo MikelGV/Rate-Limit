@@ -19,12 +19,14 @@ type Snapshot struct {
 	TrustedProxies []netip.Prefix
 	IPAllowlist    []netip.Prefix
 	Rules          []limiter.Rule
+	BucketCap      int
 }
 
 type rawConfig struct {
 	TrustedProxies []string  `yaml:"trusted_proxies"`
 	IPAllowlist    []string  `yaml:"ip_allowlist"`
 	Rules          []rawRule `yaml:"rules"`
+	BucketCap      *int      `yaml:"bucket_cap"`
 }
 
 type rawRule struct {
@@ -54,7 +56,13 @@ func Parse(data []byte) (*Snapshot, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
-	snapshot := &Snapshot{}
+	snapshot := &Snapshot{BucketCap: limiter.DefaultBucketCap}
+	if raw.BucketCap != nil {
+		if *raw.BucketCap <= 0 {
+			return nil, fmt.Errorf("bucket_cap must be positive, got %d", *raw.BucketCap)
+		}
+		snapshot.BucketCap = *raw.BucketCap
+	}
 	for _, proxy := range raw.TrustedProxies {
 		prefix, err := parseIPOrCIDR(proxy)
 		if err != nil {

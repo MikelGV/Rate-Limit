@@ -21,13 +21,34 @@ import (
 // ConfigPollInterval is how often the gateway re-reads the local YAML config.
 const ConfigPollInterval = 2 * time.Second
 
-// Options wires the gateway to its clock, config source, logger, and credential
-// validator.
+// Limiter is the request-path enforcement seam. An error from Check or Peek is
+// an internal limiter failure and makes the gateway fail open.
+type Limiter interface {
+	Check(checks []limiter.Check) (limiter.Decision, error)
+	Peek(checks []limiter.Check) (limiter.Decision, error)
+	SetBucketCap(cap int)
+	Stats() limiter.Stats
+}
+
+// FailOpenReasonLimiterError labels a fail-open event caused by an internal
+// limiter error.
+const FailOpenReasonLimiterError = "limiter_error"
+
+// Options wires the gateway to its clock, config source, logger, credential
+// validator, and limiter.
 type Options struct {
 	Clock        clock.Clock
 	ConfigSource func() ([]byte, error)
 	Logger       *slog.Logger
 	Validator    Validator
+	Limiter      Limiter
+}
+
+// Stats is a snapshot of gateway-local limiter health.
+type Stats struct {
+	ActiveBuckets int
+	Evictions     uint64
+	FailOpenTotal uint64
 }
 
 // Gateway is the assembled HTTP gateway: config reload, identity extraction,
@@ -37,8 +58,10 @@ type Gateway struct {
 	source    func() ([]byte, error)
 	logger    *slog.Logger
 	validator Validator
-	limiter   *limiter.Limiter
+	limiter   Limiter
 	snapshot  atomic.Pointer[config.Snapshot]
+
+	failOpenTotal atomic.Uint64
 
 	pollMu   sync.Mutex
 	lastPoll time.Time
@@ -59,17 +82,36 @@ func New(opts Options) *Gateway {
 	if validator == nil {
 		validator = StubValidator{}
 	}
+	limiterCore := opts.Limiter
+	if limiterCore == nil {
+		limiterCore = limiter.New(clk)
+	}
 	g := &Gateway{
 		clock:     clk,
 		source:    opts.ConfigSource,
 		logger:    logger,
 		validator: validator,
-		limiter:   limiter.New(clk),
+		limiter:   limiterCore,
 	}
-	g.snapshot.Store(&config.Snapshot{})
+	g.snapshot.Store(&config.Snapshot{BucketCap: limiter.DefaultBucketCap})
 	g.lastPoll = clk.Now()
-	g.pollConfig()
+	g.pollConfig(true)
 	return g
+}
+
+// Stats returns the current active-bucket and eviction counts.
+func (g *Gateway) Stats() Stats {
+	limiterStats := g.limiter.Stats()
+	return Stats{
+		ActiveBuckets: limiterStats.ActiveBuckets,
+		Evictions:     limiterStats.Evictions,
+		FailOpenTotal: g.failOpenTotal.Load(),
+	}
+}
+
+func (g *Gateway) failOpen(reason string, err error) {
+	g.failOpenTotal.Add(1)
+	g.logger.Error("limiter internal error; failing open", "reason", reason, "error", err)
 }
 
 // PollIfDue re-reads the config when ConfigPollInterval has elapsed on the
@@ -82,26 +124,41 @@ func (g *Gateway) PollIfDue() {
 		return
 	}
 	g.lastPoll = now
-	g.pollConfig()
+	g.pollConfig(false)
 }
 
 // pollConfig reads and validates the config. A valid config swaps atomically;
-// an invalid config is rejected and the last good snapshot stays active.
-func (g *Gateway) pollConfig() {
+// an invalid config is rejected and the last good snapshot stays active. At
+// startup, a missing or invalid source leaves the gateway running with no rules
+// and emits an error log suitable for alerting.
+func (g *Gateway) pollConfig(startup bool) {
 	if g.source == nil {
-		g.logger.Error("config source is not configured")
+		if startup {
+			g.logger.Error("startup config unavailable; continuing with no rules", "reason", "config_unavailable", "error", "config source is not configured")
+		} else {
+			g.logger.Error("config reload failed; keeping last good config", "reason", "config_unavailable", "error", "config source is not configured")
+		}
 		return
 	}
 	data, err := g.source()
 	if err != nil {
-		g.logger.Error("failed to read config; keeping last good config", "error", err)
+		if startup {
+			g.logger.Error("startup config unavailable; continuing with no rules", "reason", "config_unavailable", "error", err)
+		} else {
+			g.logger.Error("config reload failed; keeping last good config", "reason", "config_unavailable", "error", err)
+		}
 		return
 	}
 	snapshot, err := config.Parse(data)
 	if err != nil {
-		g.logger.Error("invalid config; keeping last good config", "error", err)
+		if startup {
+			g.logger.Error("startup config invalid; continuing with no rules", "reason", "invalid_config", "error", err)
+		} else {
+			g.logger.Error("invalid config reload rejected; keeping last good config", "reason", "invalid_config", "error", err)
+		}
 		return
 	}
+	g.limiter.SetBucketCap(snapshot.BucketCap)
 	g.snapshot.Store(snapshot)
 }
 
@@ -155,9 +212,13 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 				}
 			}
 		}
+		limiterFailed := false
 		if len(preAuth) > 0 {
-			decision := g.limiter.Peek(preAuth)
-			if !decision.Allowed {
+			decision, err := g.limiter.Peek(preAuth)
+			if err != nil {
+				g.failOpen(FailOpenReasonLimiterError, err)
+				limiterFailed = true
+			} else if !decision.Allowed {
 				writeRateLimited(w, decision)
 				return
 			}
@@ -189,12 +250,17 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 				checks = append(checks, limiter.Check{Rule: rule, IdentityKey: apiKeyIdentityKey(credentials.APIKey)})
 			}
 		}
-		if len(checks) == 0 {
+		if len(checks) == 0 || limiterFailed {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		decision := g.limiter.Check(checks)
+		decision, err := g.limiter.Check(checks)
+		if err != nil {
+			g.failOpen(FailOpenReasonLimiterError, err)
+			next.ServeHTTP(w, r)
+			return
+		}
 		if !decision.Allowed {
 			writeRateLimited(w, decision)
 			return
