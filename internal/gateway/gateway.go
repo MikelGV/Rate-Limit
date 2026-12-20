@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -15,11 +17,20 @@ import (
 
 	"github.com/MikelGV/Rate-Limit/internal/clock"
 	"github.com/MikelGV/Rate-Limit/internal/config"
+	"github.com/MikelGV/Rate-Limit/internal/keytoken"
 	"github.com/MikelGV/Rate-Limit/internal/limiter"
+	"github.com/MikelGV/Rate-Limit/internal/metrics"
 )
 
 // ConfigPollInterval is how often the gateway re-reads the local YAML config.
 const ConfigPollInterval = 2 * time.Second
+
+const defaultClusterSecret = "ratelimit-default-cluster-secret"
+
+const (
+	decisionOutcomeAllowed  = "allowed"
+	decisionOutcomeRejected = "rejected"
+)
 
 // Limiter is the rate-limiter core seam. An error from Check or Peek is an
 // internal limiter failure and makes the gateway fail open.
@@ -40,33 +51,42 @@ const (
 // Options wires the gateway to its clock, config source, logger, credential
 // validator, and limiter.
 type Options struct {
-	Clock        clock.Clock
-	ConfigSource func() ([]byte, error)
-	Logger       *slog.Logger
-	Validator    Validator
-	Limiter      Limiter
+	Clock         clock.Clock
+	ConfigSource  func() ([]byte, error)
+	Logger        *slog.Logger
+	Validator     Validator
+	Limiter       Limiter
+	ClusterSecret string
 }
 
-// Stats is a snapshot of gateway-local limiter health.
+// Stats is a snapshot of gateway-local limiter and config health.
 type Stats struct {
 	limiter.Stats
-	FailOpenTotal uint64
+	FailOpenTotal        uint64
+	ConfigVersion        uint64
+	ConfigReloadFailures uint64
 }
 
 // Gateway is the assembled HTTP gateway: config reload, identity extraction,
-// rate-limit checks, and pass-through to the next handler.
+// rate-limit checks, observability, and pass-through to the next handler.
 type Gateway struct {
-	clock     clock.Clock
-	source    func() ([]byte, error)
-	logger    *slog.Logger
-	validator Validator
-	limiter   Limiter
-	snapshot  atomic.Pointer[config.Snapshot]
+	clock         clock.Clock
+	source        func() ([]byte, error)
+	logger        *slog.Logger
+	validator     Validator
+	limiter       Limiter
+	clusterSecret string
+	metrics       *metrics.Registry
+	snapshot      atomic.Pointer[config.Snapshot]
 
-	failOpenTotal atomic.Uint64
+	failOpenTotal        atomic.Uint64
+	configVersion        atomic.Uint64
+	configReloadFailures atomic.Uint64
+	rejectionCount       atomic.Uint64
 
-	pollMu   sync.Mutex
-	lastPoll time.Time
+	pollMu      sync.Mutex
+	lastPoll    time.Time
+	configBytes []byte
 }
 
 // New builds a gateway and loads the startup config. Missing or invalid
@@ -88,29 +108,62 @@ func New(opts Options) *Gateway {
 	if limiterCore == nil {
 		limiterCore = limiter.New(clk)
 	}
+	registry := metrics.New()
+	registry.EnsureFailOpenReason(FailOpenReasonLimiterError)
+	registry.SetConfigVersion(0)
 	g := &Gateway{
-		clock:     clk,
-		source:    opts.ConfigSource,
-		logger:    logger,
-		validator: validator,
-		limiter:   limiterCore,
+		clock:         clk,
+		source:        opts.ConfigSource,
+		logger:        logger,
+		validator:     validator,
+		limiter:       limiterCore,
+		clusterSecret: opts.ClusterSecret,
+		metrics:       registry,
 	}
-	g.snapshot.Store(&config.Snapshot{BucketCap: limiter.DefaultBucketCap})
+	g.snapshot.Store(&config.Snapshot{
+		BucketCap:              limiter.DefaultBucketCap,
+		RejectionLogSampleRate: 1,
+	})
 	g.lastPoll = clk.Now()
 	g.pollConfig(true)
 	return g
 }
 
-// Stats returns the current active-bucket, eviction, and fail-open counts.
+// Stats returns the current active-bucket, eviction, fail-open, and config
+// health counts.
 func (g *Gateway) Stats() Stats {
 	return Stats{
-		Stats:         g.limiter.Stats(),
-		FailOpenTotal: g.failOpenTotal.Load(),
+		Stats:                g.limiter.Stats(),
+		FailOpenTotal:        g.failOpenTotal.Load(),
+		ConfigVersion:        g.configVersion.Load(),
+		ConfigReloadFailures: g.configReloadFailures.Load(),
 	}
+}
+
+// Metrics returns the current metrics in Prometheus text exposition format.
+func (g *Gateway) Metrics() string {
+	var buf bytes.Buffer
+	limiterStats := g.limiter.Stats()
+	g.metrics.WritePrometheus(&buf, limiterStats.ActiveBuckets, limiterStats.Evictions)
+	return buf.String()
+}
+
+// MetricsHandler serves the current metrics in Prometheus text format.
+func (g *Gateway) MetricsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		_, _ = w.Write([]byte(g.Metrics()))
+	})
 }
 
 func (g *Gateway) failOpen(reason string, err error) {
 	g.failOpenTotal.Add(1)
+	g.metrics.IncFailOpen(reason)
 	g.logger.Error("limiter internal error; failing open", "reason", reason, "error", err)
 }
 
@@ -155,10 +208,17 @@ func (g *Gateway) pollConfig(startup bool) {
 			err)
 		return
 	}
+	if !bytes.Equal(g.configBytes, data) {
+		g.configBytes = append([]byte(nil), data...)
+		version := g.configVersion.Add(1)
+		g.metrics.SetConfigVersion(version)
+	}
 	g.snapshot.Store(snapshot)
 }
 
 func (g *Gateway) logConfigFailure(startup bool, reason, startupMsg, reloadMsg string, err any) {
+	g.configReloadFailures.Add(1)
+	g.metrics.IncConfigReloadFailure()
 	msg := reloadMsg
 	if startup {
 		msg = startupMsg
@@ -220,11 +280,15 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 		// credential validation still runs, then all limiter rules are skipped.
 		limiterFailed := false
 		if len(preAuth) > 0 {
+			start := g.clock.Now()
 			decision, err := g.limiter.Peek(preAuth, snapshot.BucketCap)
+			g.observeCheckDuration(start)
 			if err != nil {
 				g.failOpen(FailOpenReasonLimiterError, err)
 				limiterFailed = true
 			} else if !decision.Allowed {
+				g.recordDecisions(preAuth, decisionOutcomeRejected)
+				g.logRejection(snapshot, decision, preAuth, normalizedPath)
 				writeRateLimited(w, decision)
 				return
 			}
@@ -261,19 +325,84 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 			return
 		}
 
+		start := g.clock.Now()
 		decision, err := g.limiter.Check(checks, snapshot.BucketCap)
+		g.observeCheckDuration(start)
 		if err != nil {
 			g.failOpen(FailOpenReasonLimiterError, err)
 			next.ServeHTTP(w, r)
 			return
 		}
 		if !decision.Allowed {
+			g.recordDecisions(checks, decisionOutcomeRejected)
+			g.logRejection(snapshot, decision, checks, normalizedPath)
 			writeRateLimited(w, decision)
 			return
 		}
+		g.recordDecisions(checks, decisionOutcomeAllowed)
 		writeRateLimitHeaders(w.Header(), decision)
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (g *Gateway) observeCheckDuration(start time.Time) {
+	g.metrics.ObserveCheckDuration(g.clock.Now().Sub(start).Seconds())
+}
+
+func (g *Gateway) recordDecisions(checks []limiter.Check, outcome string) {
+	recorded := make(map[string]struct{}, len(checks))
+	for _, check := range checks {
+		if _, seen := recorded[check.Rule.ID]; seen {
+			continue
+		}
+		recorded[check.Rule.ID] = struct{}{}
+		g.metrics.IncDecision(check.Rule.ID, outcome)
+	}
+}
+
+func (g *Gateway) logRejection(snapshot *config.Snapshot, decision limiter.Decision, checks []limiter.Check, endpoint string) {
+	rate := snapshot.RejectionLogSampleRate
+	if rate <= 0 {
+		return
+	}
+	if rate < 1 {
+		n := g.rejectionCount.Add(1)
+		if math.Floor(float64(n)*rate) <= math.Floor(float64(n-1)*rate) {
+			return
+		}
+	}
+	check := selectedRejectionCheck(decision, checks)
+	token := keytoken.Derive(g.clusterSecretFor(snapshot), check.IdentityKey)
+	g.logger.Warn("rate limit rejection",
+		"rule_id", check.Rule.ID,
+		"identity_type", string(check.Rule.IdentityType),
+		"endpoint", endpoint,
+		"key_token", keytoken.Truncate(token),
+	)
+}
+
+func selectedRejectionCheck(decision limiter.Decision, checks []limiter.Check) limiter.Check {
+	for _, check := range checks {
+		if check.Rule.ID == decision.SelectedRuleID && check.IdentityKey == decision.SelectedIdentityKey {
+			return check
+		}
+	}
+	for _, check := range checks {
+		if check.Rule.ID == decision.SelectedRuleID {
+			return check
+		}
+	}
+	return checks[0]
+}
+
+func (g *Gateway) clusterSecretFor(snapshot *config.Snapshot) []byte {
+	if snapshot != nil && snapshot.ClusterSecret != "" {
+		return []byte(snapshot.ClusterSecret)
+	}
+	if g.clusterSecret != "" {
+		return []byte(g.clusterSecret)
+	}
+	return []byte(defaultClusterSecret)
 }
 
 func writeRateLimitHeaders(header http.Header, decision limiter.Decision) {

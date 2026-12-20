@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/netip"
 	"strings"
 
@@ -15,17 +16,21 @@ import (
 
 // Snapshot is a validated, immutable view of the local YAML config.
 type Snapshot struct {
-	TrustedProxies []netip.Prefix
-	IPAllowlist    []netip.Prefix
-	Rules          []limiter.Rule
-	BucketCap      int
+	TrustedProxies         []netip.Prefix
+	IPAllowlist            []netip.Prefix
+	Rules                  []limiter.Rule
+	BucketCap              int
+	ClusterSecret          string
+	RejectionLogSampleRate float64
 }
 
 type rawConfig struct {
-	TrustedProxies []string  `yaml:"trusted_proxies"`
-	IPAllowlist    []string  `yaml:"ip_allowlist"`
-	Rules          []rawRule `yaml:"rules"`
-	BucketCap      *int      `yaml:"bucket_cap"`
+	TrustedProxies         []string  `yaml:"trusted_proxies"`
+	IPAllowlist            []string  `yaml:"ip_allowlist"`
+	Rules                  []rawRule `yaml:"rules"`
+	BucketCap              *int      `yaml:"bucket_cap"`
+	ClusterSecret          string    `yaml:"cluster_secret"`
+	RejectionLogSampleRate *float64  `yaml:"rejection_log_sample_rate"`
 }
 
 type rawRule struct {
@@ -55,12 +60,23 @@ func Parse(data []byte) (*Snapshot, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
-	snapshot := &Snapshot{BucketCap: limiter.DefaultBucketCap}
+	snapshot := &Snapshot{
+		BucketCap:              limiter.DefaultBucketCap,
+		ClusterSecret:          raw.ClusterSecret,
+		RejectionLogSampleRate: 1,
+	}
 	if raw.BucketCap != nil {
 		if *raw.BucketCap <= 0 {
 			return nil, fmt.Errorf("bucket_cap must be positive, got %d", *raw.BucketCap)
 		}
 		snapshot.BucketCap = *raw.BucketCap
+	}
+	if raw.RejectionLogSampleRate != nil {
+		rate := *raw.RejectionLogSampleRate
+		if math.IsNaN(rate) || math.IsInf(rate, 0) || rate < 0 || rate > 1 {
+			return nil, fmt.Errorf("rejection_log_sample_rate must be between 0 and 1, got %v", rate)
+		}
+		snapshot.RejectionLogSampleRate = rate
 	}
 	for _, proxy := range raw.TrustedProxies {
 		prefix, err := parseIPOrCIDR(proxy)

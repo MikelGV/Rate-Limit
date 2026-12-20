@@ -101,3 +101,40 @@ rules: []
 		t.Fatal("Parse returned nil error for invalid ip_allowlist entry")
 	}
 }
+
+func TestParseObservabilitySettingsAndDefaults(t *testing.T) {
+	defaults, err := Parse([]byte("rules: []\n"))
+	if err != nil {
+		t.Fatalf("Parse defaults returned error: %v", err)
+	}
+	if defaults.ClusterSecret != "" {
+		t.Errorf("default ClusterSecret = %q, want empty", defaults.ClusterSecret)
+	}
+	if defaults.RejectionLogSampleRate != 1 {
+		t.Errorf("default RejectionLogSampleRate = %v, want 1", defaults.RejectionLogSampleRate)
+	}
+
+	configured, err := Parse([]byte(`
+cluster_secret: shared-secret
+rejection_log_sample_rate: 0.25
+rules: []
+`))
+	if err != nil {
+		t.Fatalf("Parse configured returned error: %v", err)
+	}
+	if configured.ClusterSecret != "shared-secret" {
+		t.Errorf("ClusterSecret = %q, want shared-secret", configured.ClusterSecret)
+	}
+	if configured.RejectionLogSampleRate != 0.25 {
+		t.Errorf("RejectionLogSampleRate = %v, want 0.25", configured.RejectionLogSampleRate)
+	}
+}
+
+func TestParseRejectsOutOfRangeRejectionLogSampleRate(t *testing.T) {
+	for _, value := range []string{"-0.1", "1.1", ".nan", ".inf"} {
+		_, err := Parse([]byte("rejection_log_sample_rate: " + value + "\nrules: []\n"))
+		if err == nil {
+			t.Fatalf("Parse accepted rejection_log_sample_rate %s", value)
+		}
+	}
+}

@@ -2,7 +2,9 @@ package gateway_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/MikelGV/Rate-Limit/internal/gateway"
+	"github.com/MikelGV/Rate-Limit/internal/keytoken"
 	"github.com/MikelGV/Rate-Limit/internal/limiter"
 )
 
@@ -1357,5 +1360,288 @@ rules:
 	}
 	if rec := sys.request(http.MethodGet, "/resource", "10.0.0.7:1234", headers); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("third allowlisted request status = %d, want 429 from the API-key rule", rec.Code)
+	}
+}
+
+func TestMetricsExposeDecisionsDurationBucketsEvictionsConfigAndFailOpen(t *testing.T) {
+	var logs bytes.Buffer
+	sys := newTestSystemWithOptions(t, `
+bucket_cap: 2
+rules:
+  - id: login-burst
+    identity: ip
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    endpoints:
+      - exact: /login
+`, gateway.Options{Logger: slog.New(slog.NewJSONHandler(&logs, nil))})
+
+	// One allowed request and one rejected request for the same identity.
+	if rec := sys.requestFrom("203.0.113.1", "/login"); rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec.Code)
+	}
+	if rec := sys.requestFrom("203.0.113.1", "/login"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429", rec.Code)
+	}
+	// Fill the two-bucket table, then force an LRU eviction.
+	if rec := sys.requestFrom("203.0.113.2", "/login"); rec.Code != http.StatusOK {
+		t.Fatalf("request B status = %d, want 200", rec.Code)
+	}
+	if rec := sys.requestFrom("203.0.113.3", "/login"); rec.Code != http.StatusOK {
+		t.Fatalf("request C status = %d, want 200", rec.Code)
+	}
+
+	metrics := sys.gateway.Metrics()
+	for _, want := range []string{
+		`ratelimit_decisions_total{rule="login-burst",outcome="allowed"} 3`,
+		`ratelimit_decisions_total{rule="login-burst",outcome="rejected"} 1`,
+		"# TYPE ratelimit_check_duration_seconds histogram",
+		"ratelimit_check_duration_seconds_count",
+		"ratelimit_active_buckets 2",
+		"ratelimit_evictions_total 1",
+		`ratelimit_failopen_total{reason="limiter_error"} 0`,
+		"ratelimit_config_version 1",
+		"ratelimit_config_reload_failures_total 0",
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Errorf("metrics missing %q:\n%s", want, metrics)
+		}
+	}
+	if strings.Contains(metrics, "203.0.113") {
+		t.Errorf("metrics leaked a raw identity value:\n%s", metrics)
+	}
+
+	// Polling an unchanged config must not bump the version or count a failure.
+	sys.advance(2 * time.Second)
+	metrics = sys.gateway.Metrics()
+	if !strings.Contains(metrics, "ratelimit_config_version 1") ||
+		!strings.Contains(metrics, "ratelimit_config_reload_failures_total 0") {
+		t.Errorf("unchanged config poll changed health metrics:\n%s", metrics)
+	}
+
+	sys.reload("rules:\n  - id: broken\n    capacity: -1\n")
+	metrics = sys.gateway.Metrics()
+	if !strings.Contains(metrics, "ratelimit_config_version 1") ||
+		!strings.Contains(metrics, "ratelimit_config_reload_failures_total 1") {
+		t.Errorf("invalid reload health metrics wrong:\n%s", metrics)
+	}
+	sys.reload(`
+rules:
+  - id: signup-burst
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    scope: local
+`)
+	metrics = sys.gateway.Metrics()
+	if !strings.Contains(metrics, "ratelimit_config_version 2") ||
+		!strings.Contains(metrics, "ratelimit_config_reload_failures_total 1") {
+		t.Errorf("valid reload health metrics wrong:\n%s", metrics)
+	}
+	if !strings.Contains(logs.String(), `"reason":"`+gateway.ConfigReasonInvalid+`"`) {
+		t.Errorf("invalid reload log missing reason:\n%s", logs.String())
+	}
+
+	rec := httptest.NewRecorder()
+	sys.gateway.MetricsHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metrics handler status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "text/plain") {
+		t.Errorf("metrics Content-Type = %q, want text/plain", got)
+	}
+	if !strings.Contains(rec.Body.String(), "ratelimit_config_version 2") {
+		t.Errorf("metrics handler body missing current metrics:\n%s", rec.Body.String())
+	}
+
+	t.Run("fail-open", func(t *testing.T) {
+		failSys := newTestSystemWithOptions(t, singleRuleConfig, gateway.Options{
+			Limiter: failingLimiter{checkErr: errors.New("boom")},
+		})
+		if rec := failSys.requestFrom("203.0.113.9", "/login"); rec.Code != http.StatusOK {
+			t.Fatalf("fail-open request status = %d, want 200", rec.Code)
+		}
+		failMetrics := failSys.gateway.Metrics()
+		if !strings.Contains(failMetrics, `ratelimit_failopen_total{reason="limiter_error"} 1`) {
+			t.Errorf("fail-open metric missing or wrong:\n%s", failMetrics)
+		}
+	})
+}
+
+type rejectionLogEntry struct {
+	msg          string
+	ruleID       string
+	identityType string
+	endpoint     string
+	keyToken     string
+}
+
+func parseRejectionLogs(t *testing.T, output string) []rejectionLogEntry {
+	t.Helper()
+	var entries []rejectionLogEntry
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("log line is not JSON: %v: %s", err, line)
+		}
+		msg, _ := record["msg"].(string)
+		if msg != "rate limit rejection" {
+			continue
+		}
+		entry := rejectionLogEntry{msg: msg}
+		entry.ruleID, _ = record["rule_id"].(string)
+		entry.identityType, _ = record["identity_type"].(string)
+		entry.endpoint, _ = record["endpoint"].(string)
+		entry.keyToken, _ = record["key_token"].(string)
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+func TestRejectionLogsAreStructuredSampledAndUseTruncatedKeyTokens(t *testing.T) {
+	const secret = "cluster-secret-one"
+	const rawUser = "alice"
+	const rawIP = "203.0.113.7"
+	const rawAPIKey = "super-secret-key"
+	configWithSecret := func(secret string, sampleRate string) string {
+		return fmt.Sprintf(`
+cluster_secret: %s
+rejection_log_sample_rate: %s
+rules:
+  - id: user-rule
+    identity: user
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    endpoints:
+      - prefix: /api
+  - id: ip-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    endpoints:
+      - prefix: /api
+`, secret, sampleRate)
+	}
+
+	var logs bytes.Buffer
+	sys := newTestSystemWithOptions(t, configWithSecret(secret, "1"), gateway.Options{
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+	headers := map[string]string{
+		"Authorization": "Bearer " + rawUser,
+		"X-API-Key":     rawAPIKey,
+	}
+	if rec := sys.request(http.MethodGet, "/api/resource?token=secret", rawIP+":1234", headers); rec.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", rec.Code)
+	}
+	if rec := sys.request(http.MethodGet, "/api/resource?token=secret", rawIP+":1234", headers); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("second request status = %d, want 429", rec.Code)
+	}
+
+	entries := parseRejectionLogs(t, logs.String())
+	if len(entries) != 1 {
+		t.Fatalf("rejection log entries = %d, want 1; logs=%s", len(entries), logs.String())
+	}
+	entry := entries[0]
+	if entry.ruleID == "" || entry.identityType == "" || entry.endpoint == "" || entry.keyToken == "" {
+		t.Fatalf("rejection log missing required fields: %+v", entry)
+	}
+	if entry.ruleID != "ip-rule" && entry.ruleID != "user-rule" {
+		t.Errorf("rule_id = %q, want configured rule id", entry.ruleID)
+	}
+	if entry.endpoint != "/api/resource" {
+		t.Errorf("endpoint = %q, want normalized path without query", entry.endpoint)
+	}
+	if len(entry.keyToken) != keytoken.TruncatedLength {
+		t.Errorf("key_token = %q, want %d-char truncated token", entry.keyToken, keytoken.TruncatedLength)
+	}
+
+	// The logged token must be the truncated HMAC of the selected identity key.
+	var selectedKey string
+	switch entry.identityType {
+	case string(limiter.IdentityIP):
+		selectedKey = "ip:" + rawIP
+	case string(limiter.IdentityUser):
+		selectedKey = "user:" + rawUser
+	default:
+		t.Fatalf("unexpected identity_type %q", entry.identityType)
+	}
+	wantToken := keytoken.Truncate(keytoken.Derive([]byte(secret), selectedKey))
+	if entry.keyToken != wantToken {
+		t.Errorf("key_token = %q, want truncated HMAC %q", entry.keyToken, wantToken)
+	}
+
+	output := logs.String()
+	for _, raw := range []string{rawIP, rawUser, rawAPIKey, "token=secret"} {
+		if strings.Contains(output, raw) {
+			t.Errorf("rejection logs leaked raw value %q:\n%s", raw, output)
+		}
+	}
+
+	// Same cluster secret and identity produce the same truncated token.
+	var logsAgain bytes.Buffer
+	sysAgain := newTestSystemWithOptions(t, configWithSecret(secret, "1"), gateway.Options{
+		Logger: slog.New(slog.NewJSONHandler(&logsAgain, nil)),
+	})
+	sysAgain.requestFrom(rawIP, "/api/resource")
+	sysAgain.requestFrom(rawIP, "/api/resource")
+	againEntries := parseRejectionLogs(t, logsAgain.String())
+	if len(againEntries) != 1 {
+		t.Fatalf("second system rejection logs = %d, want 1", len(againEntries))
+	}
+	againKey := keytoken.Truncate(keytoken.Derive([]byte(secret), "ip:"+rawIP))
+	if againEntries[0].keyToken != againKey {
+		t.Errorf("same secret produced token %q, want %q", againEntries[0].keyToken, againKey)
+	}
+	if againEntries[0].keyToken != entry.keyToken {
+		t.Errorf("same secret and identity produced different tokens: %q vs %q", againEntries[0].keyToken, entry.keyToken)
+	}
+
+	// A different cluster secret produces a different token.
+	var logsOther bytes.Buffer
+	sysOther := newTestSystemWithOptions(t, configWithSecret("cluster-secret-two", "1"), gateway.Options{
+		Logger: slog.New(slog.NewJSONHandler(&logsOther, nil)),
+	})
+	sysOther.requestFrom(rawIP, "/api/resource")
+	sysOther.requestFrom(rawIP, "/api/resource")
+	otherEntries := parseRejectionLogs(t, logsOther.String())
+	if len(otherEntries) != 1 {
+		t.Fatalf("other-secret rejection logs = %d, want 1", len(otherEntries))
+	}
+	if otherEntries[0].keyToken == againKey {
+		t.Errorf("rotating the cluster secret did not change the key token")
+	}
+
+	// Sampling deterministically keeps half of rejections.
+	var sampledLogs bytes.Buffer
+	sampled := newTestSystemWithOptions(t, configWithSecret(secret, "0.5"), gateway.Options{
+		Logger: slog.New(slog.NewJSONHandler(&sampledLogs, nil)),
+	})
+	if rec := sampled.requestFrom(rawIP, "/api/resource"); rec.Code != http.StatusOK {
+		t.Fatalf("sampled initial request status = %d, want 200", rec.Code)
+	}
+	for i := 0; i < 4; i++ {
+		if rec := sampled.requestFrom(rawIP, "/api/resource"); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("sampled rejection %d status = %d, want 429", i+1, rec.Code)
+		}
+	}
+	if got := len(parseRejectionLogs(t, sampledLogs.String())); got != 2 {
+		t.Errorf("sampled rejection logs = %d, want 2 of 4 at rate 0.5", got)
+	}
+
+	var disabledLogs bytes.Buffer
+	disabled := newTestSystemWithOptions(t, configWithSecret(secret, "0"), gateway.Options{
+		Logger: slog.New(slog.NewJSONHandler(&disabledLogs, nil)),
+	})
+	disabled.requestFrom(rawIP, "/api/resource")
+	disabled.requestFrom(rawIP, "/api/resource")
+	if got := len(parseRejectionLogs(t, disabledLogs.String())); got != 0 {
+		t.Errorf("rate 0 emitted %d rejection logs, want 0", got)
 	}
 }

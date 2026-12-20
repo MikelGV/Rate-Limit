@@ -4,6 +4,14 @@
 # least-recently-used bucket is evicted and its replacement starts full.
 bucket_cap: 100000
 
+# Shared secret used to derive opaque HMAC key tokens for logs and control-plane
+# traffic. Rotating it deliberately resets correlation with existing state.
+cluster_secret: change-me
+
+# Fraction of rejected requests that emit a structured rejection log (default 1,
+# all rejections). Set to 0 to disable rejection logs.
+rejection_log_sample_rate: 1
+
 trusted_proxies: []
 
 # Source CIDRs that skip rules on the ip identity key only. User and API-key
