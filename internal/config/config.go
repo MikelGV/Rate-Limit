@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/netip"
 	"strings"
 
@@ -19,12 +18,14 @@ type Snapshot struct {
 	TrustedProxies []netip.Prefix
 	IPAllowlist    []netip.Prefix
 	Rules          []limiter.Rule
+	BucketCap      int
 }
 
 type rawConfig struct {
 	TrustedProxies []string  `yaml:"trusted_proxies"`
 	IPAllowlist    []string  `yaml:"ip_allowlist"`
 	Rules          []rawRule `yaml:"rules"`
+	BucketCap      *int      `yaml:"bucket_cap"`
 }
 
 type rawRule struct {
@@ -54,7 +55,13 @@ func Parse(data []byte) (*Snapshot, error) {
 		return nil, fmt.Errorf("parse config: %w", err)
 	}
 
-	snapshot := &Snapshot{}
+	snapshot := &Snapshot{BucketCap: limiter.DefaultBucketCap}
+	if raw.BucketCap != nil {
+		if *raw.BucketCap <= 0 {
+			return nil, fmt.Errorf("bucket_cap must be positive, got %d", *raw.BucketCap)
+		}
+		snapshot.BucketCap = *raw.BucketCap
+	}
 	for _, proxy := range raw.TrustedProxies {
 		prefix, err := parseIPOrCIDR(proxy)
 		if err != nil {
@@ -95,12 +102,6 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 	default:
 		return limiter.Rule{}, fmt.Errorf("identity %q must be one of %q, %q, or %q", raw.Identity, limiter.IdentityUser, limiter.IdentityIP, limiter.IdentityAPIKey)
 	}
-	if raw.Capacity <= 0 {
-		return limiter.Rule{}, fmt.Errorf("capacity must be positive, got %d", raw.Capacity)
-	}
-	if math.IsNaN(raw.RefillRate) || math.IsInf(raw.RefillRate, 0) || raw.RefillRate <= 0 {
-		return limiter.Rule{}, fmt.Errorf("refill_rate must be a positive number, got %v", raw.RefillRate)
-	}
 	scope := limiter.Scope(raw.Scope)
 	if scope == "" {
 		scope = limiter.ScopeLocal
@@ -115,6 +116,9 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 		Capacity:     raw.Capacity,
 		RefillRate:   raw.RefillRate,
 		Scope:        scope,
+	}
+	if err := rule.Validate(); err != nil {
+		return limiter.Rule{}, err
 	}
 	for j, endpoint := range raw.Endpoints {
 		matcher, err := compileEndpoint(endpoint)

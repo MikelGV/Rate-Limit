@@ -1,6 +1,9 @@
 package limiter
 
 import (
+	"container/list"
+	"errors"
+	"fmt"
 	"math"
 	"path"
 	"strings"
@@ -9,6 +12,16 @@ import (
 
 	"github.com/MikelGV/Rate-Limit/internal/clock"
 )
+
+// ErrInvalidCheck indicates that a rule passed to the limiter has parameters
+// the core cannot enforce.
+var ErrInvalidCheck = errors.New("limiter: invalid check")
+
+// ErrCorruptBucket indicates that a stored bucket has values the core cannot enforce.
+var ErrCorruptBucket = errors.New("limiter: corrupt bucket")
+
+// DefaultBucketCap is the default maximum number of buckets held per instance.
+const DefaultBucketCap = 100_000
 
 // IdentityType is the category of an identity extracted from a request.
 type IdentityType string
@@ -66,6 +79,17 @@ func (r Rule) MatchesPath(normalizedPath string) bool {
 	return false
 }
 
+// Validate checks that a rule has enforceable bucket parameters.
+func (r Rule) Validate() error {
+	if r.Capacity <= 0 {
+		return fmt.Errorf("capacity must be positive, got %d", r.Capacity)
+	}
+	if math.IsNaN(r.RefillRate) || math.IsInf(r.RefillRate, 0) || r.RefillRate <= 0 {
+		return fmt.Errorf("refill_rate must be a positive number, got %v", r.RefillRate)
+	}
+	return nil
+}
+
 // NormalizePath cleans a request path for endpoint matching. The query string
 // is not part of the path passed by net/http.
 func NormalizePath(p string) string {
@@ -111,43 +135,70 @@ type stagedBucket struct {
 	state bucket
 }
 
+// Stats is a snapshot of the limiter's bucket-table health.
+type Stats struct {
+	ActiveBuckets int
+	Evictions     uint64
+}
+
 // Limiter is the pure in-memory token-bucket core. It has no I/O and takes
 // all time from the injected clock.
 type Limiter struct {
 	clock   clock.Clock
 	mu      sync.Mutex
 	buckets map[bucketKey]*bucket
+	order   *list.List // front is most recently used; values are bucketKey
+	nodes   map[bucketKey]*list.Element
+	evicted uint64
 }
 
 func New(clock clock.Clock) *Limiter {
 	return &Limiter{
 		clock:   clock,
 		buckets: make(map[bucketKey]*bucket),
+		order:   list.New(),
+		nodes:   make(map[bucketKey]*list.Element),
 	}
+}
+
+// Stats returns the current active-bucket and eviction counts.
+func (l *Limiter) Stats() Stats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Stats{ActiveBuckets: len(l.buckets), Evictions: l.evicted}
 }
 
 // Check applies one all-or-nothing check across every supplied rule/identity
 // key pair. If every bucket has a token, one token is consumed from each. If
 // any bucket is empty, nothing is consumed and no bucket state is mutated.
-func (l *Limiter) Check(checks []Check) Decision {
-	return l.evaluate(checks, true)
+// bucketCap bounds the bucket table; a non-positive cap uses DefaultBucketCap.
+func (l *Limiter) Check(checks []Check, bucketCap int) (Decision, error) {
+	return l.evaluate(checks, true, bucketCap)
 }
 
 // Peek evaluates the same all-or-nothing decision as Check without consuming a
 // token from any bucket or creating a missing bucket. It is used for the
-// pre-auth IP check.
-func (l *Limiter) Peek(checks []Check) Decision {
-	return l.evaluate(checks, false)
+// pre-auth IP check. bucketCap bounds the bucket table; a non-positive cap uses
+// DefaultBucketCap.
+func (l *Limiter) Peek(checks []Check, bucketCap int) (Decision, error) {
+	return l.evaluate(checks, false, bucketCap)
 }
 
-func (l *Limiter) evaluate(checks []Check, consume bool) Decision {
+func (l *Limiter) evaluate(checks []Check, consume bool, bucketCap int) (Decision, error) {
 	if len(checks) == 0 {
-		return Decision{Allowed: true}
+		return Decision{Allowed: true}, nil
+	}
+	if err := validateChecks(checks); err != nil {
+		return Decision{}, err
+	}
+	if bucketCap <= 0 {
+		bucketCap = DefaultBucketCap
 	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	l.trimToCapLocked(bucketCap)
 	now := l.clock.Now()
 	staged := make([]stagedBucket, len(checks))
 	for i, check := range checks {
@@ -163,12 +214,18 @@ func (l *Limiter) evaluate(checks []Check, consume bool) Decision {
 			}
 		} else {
 			state = *existing
+			if err := validateBucket(state); err != nil {
+				return Decision{}, err
+			}
 			refill(&state, now)
 			state.capacity = capacity
 			if state.tokens > state.capacity {
 				state.tokens = state.capacity
 			}
 			state.refillRate = check.Rule.RefillRate
+			// Recency tracks any access, including Peek and rejected checks,
+			// so cardinality protection follows recently seen keys.
+			l.touchLocked(key)
 		}
 		staged[i] = stagedBucket{check: check, key: key, state: state}
 	}
@@ -182,7 +239,7 @@ func (l *Limiter) evaluate(checks []Check, consume bool) Decision {
 				Remaining:         0,
 				ResetSeconds:      ceilWholeSeconds(secondsUntilFull(&selected.state)),
 				RetryAfterSeconds: ceilWholeSeconds(longestEmptyWait(staged)),
-			}
+			}, nil
 		}
 	}
 
@@ -193,9 +250,21 @@ func (l *Limiter) evaluate(checks []Check, consume bool) Decision {
 		}
 	}
 	if consume {
+		// Existing buckets are updated before new ones are inserted, so an
+		// insertion that evicts an existing staged bucket cannot be confused
+		// with a missing bucket later in this loop.
 		for i := range staged {
-			state := staged[i].state
-			l.buckets[staged[i].key] = &state
+			if _, exists := l.buckets[staged[i].key]; exists {
+				state := staged[i].state
+				l.buckets[staged[i].key] = &state
+				l.touchLocked(staged[i].key)
+			}
+		}
+		for i := range staged {
+			if _, exists := l.buckets[staged[i].key]; !exists {
+				state := staged[i].state
+				l.insertLocked(staged[i].key, &state, bucketCap)
+			}
 		}
 	}
 	selected := selectAllowedBucket(staged)
@@ -204,7 +273,64 @@ func (l *Limiter) evaluate(checks []Check, consume bool) Decision {
 		Limit:        selected.check.Rule.Capacity,
 		Remaining:    floorTokens(selected.state.tokens),
 		ResetSeconds: ceilWholeSeconds(secondsUntilFull(&selected.state)),
+	}, nil
+}
+
+func validateChecks(checks []Check) error {
+	for _, check := range checks {
+		if err := check.Rule.Validate(); err != nil {
+			return fmt.Errorf("%w: rule %q: %v", ErrInvalidCheck, check.Rule.ID, err)
+		}
 	}
+	return nil
+}
+
+func validateBucket(state bucket) error {
+	if math.IsNaN(state.tokens) || math.IsInf(state.tokens, 0) || state.tokens < 0 {
+		return fmt.Errorf("%w: tokens=%v", ErrCorruptBucket, state.tokens)
+	}
+	if math.IsNaN(state.capacity) || math.IsInf(state.capacity, 0) || state.capacity <= 0 {
+		return fmt.Errorf("%w: capacity=%v", ErrCorruptBucket, state.capacity)
+	}
+	if math.IsNaN(state.refillRate) || math.IsInf(state.refillRate, 0) || state.refillRate <= 0 {
+		return fmt.Errorf("%w: refill rate=%v", ErrCorruptBucket, state.refillRate)
+	}
+	return nil
+}
+
+func (l *Limiter) touchLocked(key bucketKey) {
+	if node := l.nodes[key]; node != nil {
+		l.order.MoveToFront(node)
+	}
+}
+
+func (l *Limiter) trimToCapLocked(cap int) {
+	for len(l.buckets) > cap {
+		l.evictOldestLocked()
+	}
+}
+
+func (l *Limiter) insertLocked(key bucketKey, state *bucket, cap int) {
+	if cap < 1 {
+		cap = DefaultBucketCap
+	}
+	for len(l.buckets) >= cap {
+		l.evictOldestLocked()
+	}
+	l.buckets[key] = state
+	l.nodes[key] = l.order.PushFront(key)
+}
+
+func (l *Limiter) evictOldestLocked() {
+	oldest := l.order.Back()
+	if oldest == nil {
+		return
+	}
+	key := oldest.Value.(bucketKey)
+	l.order.Remove(oldest)
+	delete(l.nodes, key)
+	delete(l.buckets, key)
+	l.evicted++
 }
 
 func selectAllowedBucket(staged []stagedBucket) stagedBucket {

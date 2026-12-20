@@ -49,6 +49,35 @@ rules:
 	}
 }
 
+func TestParseUsesDefaultBucketCapWhenOmitted(t *testing.T) {
+	snapshot, err := Parse([]byte("rules: []\n"))
+	if err != nil {
+		t.Fatalf("Parse returned error: %v", err)
+	}
+	if snapshot.BucketCap != limiter.DefaultBucketCap {
+		t.Fatalf("BucketCap = %d, want %d", snapshot.BucketCap, limiter.DefaultBucketCap)
+	}
+}
+
+func TestParseAcceptsExplicitBucketCap(t *testing.T) {
+	snapshot, err := Parse([]byte("bucket_cap: 123\nrules: []\n"))
+	if err != nil {
+		t.Fatalf("Parse returned error: %v", err)
+	}
+	if snapshot.BucketCap != 123 {
+		t.Fatalf("BucketCap = %d, want 123", snapshot.BucketCap)
+	}
+}
+
+func TestParseRejectsNonPositiveBucketCap(t *testing.T) {
+	for _, value := range []string{"0", "-1"} {
+		_, err := Parse([]byte("bucket_cap: " + value + "\nrules: []\n"))
+		if err == nil {
+			t.Fatalf("Parse accepted bucket_cap %s", value)
+		}
+	}
+}
+
 func TestParseRejectsUnknownIdentity(t *testing.T) {
 	_, err := Parse([]byte(`
 rules:

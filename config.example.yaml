@@ -1,4 +1,9 @@
 # Example local gateway config. Polled every 2 seconds.
+
+# Maximum in-memory buckets per instance (default 100000). At the cap the
+# least-recently-used bucket is evicted and its replacement starts full.
+bucket_cap: 100000
+
 trusted_proxies: []
 
 # Source CIDRs that skip rules on the ip identity key only. User and API-key
