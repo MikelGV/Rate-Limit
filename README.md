@@ -21,10 +21,10 @@ The gateway extracts an `ip` identity key from every request (IPv6 keyed by /64,
 
 Source CIDRs in `ip_allowlist` skip rules on the `ip` identity key only; `user` and `apikey` rules still apply. Every matching rule is checked atomically, and rate-limit headers describe the selected bucket (smallest fill ratio on allowed requests, longest-wait empty bucket on rejected requests).
 
-## State, config resilience, and fail-open behavior
+## Bucket table, config resilience, and fail-open behavior
 
-- Bucket state is in memory per instance and bounded by `bucket_cap` (default 100,000). At the cap, the least-recently-used bucket is evicted and counted; a recreated bucket starts full.
+- The bucket table is in memory per instance and bounded by `bucket_cap` (default 100,000). At the cap, the least-recently-used bucket is evicted; a recreated bucket starts full. `gateway.Stats()` exposes `ActiveBuckets` and `Evictions`.
 - Restarts and rolling deploys reset buckets to full. For local rules, N instances (including old and new instances serving side by side during a rolling deploy) can admit up to about N times the configured limit.
-- The config file is polled every 2 seconds. A valid reload swaps atomically. An invalid reload is rejected and the last good config remains active; no partial rules or `bucket_cap` changes apply.
+- The config file is polled every 2 seconds. A valid reload swaps rules and `bucket_cap` atomically as one snapshot. An invalid reload is rejected and the last good config remains active; no partial rules or `bucket_cap` changes apply.
 - Missing or invalid config at startup leaves the gateway running with no rules and emits a structured `ERROR` log (`reason=config_unavailable` or `reason=invalid_config`) for alerting.
-- A limiter internal error fails open: the request passes to the upstream with no rate-limit headers, `ratelimit_failopen_total` (`gateway.Stats().FailOpenTotal`) increments, and an `ERROR` log with `reason=limiter_error` is emitted. `gateway.Stats()` also exposes `ActiveBuckets` and `Evictions`.
+- A limiter internal error fails open: the request passes to the upstream with no rate-limit headers, `gateway.Stats().FailOpenTotal` increments, and an `ERROR` log with `reason=limiter_error` is emitted.

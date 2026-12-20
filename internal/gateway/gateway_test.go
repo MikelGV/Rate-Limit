@@ -67,21 +67,19 @@ type failingLimiter struct {
 	checkErr error
 }
 
-func (f failingLimiter) Check([]limiter.Check) (limiter.Decision, error) {
+func (f failingLimiter) Check([]limiter.Check, int) (limiter.Decision, error) {
 	if f.checkErr != nil {
 		return limiter.Decision{}, f.checkErr
 	}
 	return limiter.Decision{Allowed: true}, nil
 }
 
-func (f failingLimiter) Peek([]limiter.Check) (limiter.Decision, error) {
+func (f failingLimiter) Peek([]limiter.Check, int) (limiter.Decision, error) {
 	if f.peekErr != nil {
 		return limiter.Decision{}, f.peekErr
 	}
 	return limiter.Decision{Allowed: true}, nil
 }
-
-func (failingLimiter) SetBucketCap(int) {}
 
 func (failingLimiter) Stats() limiter.Stats { return limiter.Stats{} }
 
@@ -341,17 +339,27 @@ rules:
     refill_rate: 0.001
     scope: local
 `)
+
+	// The reloaded cap is read from the same snapshot as the rules on the next
+	// check: the least-recently-used bucket (203.0.113.1) is trimmed away.
+	c := sys.requestFrom("203.0.113.3", "/resource")
+	if c.Code != http.StatusOK {
+		t.Fatalf("existing bucket request status = %d, want 200", c.Code)
+	}
 	if got := sys.gateway.Stats(); got.ActiveBuckets != 2 || got.Evictions != 1 {
-		t.Fatalf("stats after reload = %+v, want active=2 evictions=1", got)
+		t.Fatalf("stats after trim = %+v, want active=2 evictions=1", got)
 	}
 
-	// The least-recently-used bucket (203.0.113.1) was evicted and starts full.
+	// The evicted bucket is recreated full.
 	recreated := sys.requestFrom("203.0.113.1", "/resource")
 	if recreated.Code != http.StatusOK {
 		t.Fatalf("recreated bucket status = %d, want 200", recreated.Code)
 	}
 	if got := recreated.Header().Get("RateLimit-Remaining"); got != "1" {
 		t.Errorf("recreated bucket Remaining = %q, want 1", got)
+	}
+	if got := sys.gateway.Stats(); got.ActiveBuckets != 2 || got.Evictions != 2 {
+		t.Fatalf("stats after recreation = %+v, want active=2 evictions=2", got)
 	}
 }
 
@@ -368,37 +376,56 @@ rules:
     refill_rate: 0.001
     scope: local
 `
-	oldInstance := newTestSystem(t, config)
-	for i := 0; i < 2; i++ {
-		if rec := oldInstance.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusOK {
-			t.Fatalf("old instance request %d = %d, want 200", i+1, rec.Code)
-		}
-	}
-	if rec := oldInstance.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("old instance drained status = %d, want 429", rec.Code)
-	}
 
-	// Restart: the replacement process starts with full buckets.
-	restarted := newTestSystem(t, config)
-	rec := restarted.requestFrom("203.0.113.7", "/resource")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("restarted instance status = %d, want 200", rec.Code)
-	}
-	if got := rec.Header().Get("RateLimit-Remaining"); got != "1" {
-		t.Errorf("restarted instance Remaining = %q, want 1 from a full bucket", got)
-	}
-
-	// Rolling deploy: the replacement instance admits a full bucket for the
-	// same key while the old instance is still running.
-	replacement := newTestSystem(t, config)
-	for i := 0; i < 2; i++ {
-		if rec := replacement.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusOK {
-			t.Fatalf("replacement instance request %d = %d, want 200", i+1, rec.Code)
+	t.Run("restart", func(t *testing.T) {
+		oldInstance := newTestSystem(t, config)
+		for i := 0; i < 2; i++ {
+			if rec := oldInstance.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusOK {
+				t.Fatalf("old instance request %d = %d, want 200", i+1, rec.Code)
+			}
 		}
-	}
-	if rec := replacement.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("replacement instance drained status = %d, want 429", rec.Code)
-	}
+		if rec := oldInstance.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("old instance drained status = %d, want 429", rec.Code)
+		}
+
+		restarted := newTestSystem(t, config)
+		rec := restarted.requestFrom("203.0.113.7", "/resource")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("restarted instance status = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("RateLimit-Remaining"); got != "1" {
+			t.Errorf("restarted instance Remaining = %q, want 1 from a full bucket", got)
+		}
+	})
+
+	t.Run("rolling deploy", func(t *testing.T) {
+		oldInstance := newTestSystem(t, config)
+		replacement := newTestSystem(t, config)
+		admitted := 0
+		for i := 0; i < 2; i++ {
+			if rec := oldInstance.requestFrom("203.0.113.7", "/resource"); rec.Code == http.StatusOK {
+				admitted++
+			} else {
+				t.Fatalf("old instance request %d = %d, want 200", i+1, rec.Code)
+			}
+			if rec := replacement.requestFrom("203.0.113.7", "/resource"); rec.Code == http.StatusOK {
+				admitted++
+			} else {
+				t.Fatalf("replacement instance request %d = %d, want 200", i+1, rec.Code)
+			}
+		}
+		// Both instances enforce the configured capacity independently: the
+		// documented consequence is up to N times the limit during overlap.
+		if admitted != 4 {
+			t.Fatalf("admitted during rolling deploy = %d, want 4 (2 instances x capacity 2)", admitted)
+		}
+		if rec := oldInstance.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("old instance drained status = %d, want 429", rec.Code)
+		}
+		if rec := replacement.requestFrom("203.0.113.7", "/resource"); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("replacement instance drained status = %d, want 429", rec.Code)
+		}
+	})
 }
 
 func TestConfigPolledEveryTwoSecondsAndSwapsAtomically(t *testing.T) {
@@ -513,11 +540,18 @@ rules:
 	if notApplied.Code != http.StatusOK || notApplied.Header().Get("RateLimit-Limit") != "" {
 		t.Fatalf("valid rule from invalid config was partially applied: status=%d limit=%q", notApplied.Code, notApplied.Header().Get("RateLimit-Limit"))
 	}
-	if got := sys.gateway.Stats(); got.ActiveBuckets != 2 || got.Evictions != 0 {
-		t.Fatalf("invalid bucket_cap was partially applied: stats=%+v, want active=2 evictions=0", got)
+	another := sys.requestFrom("203.0.113.9", "/login")
+	if another.Code != http.StatusOK || another.Header().Get("RateLimit-Limit") != "2" {
+		t.Fatalf("third /login status=%d limit=%q, want 200 limit=2", another.Code, another.Header().Get("RateLimit-Limit"))
+	}
+	if got := sys.gateway.Stats(); got.ActiveBuckets != 3 || got.Evictions != 0 {
+		t.Fatalf("invalid bucket_cap was partially applied: stats=%+v, want active=3 evictions=0", got)
 	}
 	if !strings.Contains(logs.String(), `"level":"ERROR"`) {
 		t.Errorf("invalid reload did not emit an error log: %s", logs.String())
+	}
+	if !strings.Contains(logs.String(), `"reason":"`+gateway.ConfigReasonInvalid+`"`) {
+		t.Errorf("invalid reload log missing reason %q: %s", gateway.ConfigReasonInvalid, logs.String())
 	}
 }
 
@@ -532,13 +566,13 @@ func TestMissingOrInvalidStartupConfigRunsWithNoRulesAndLogsError(t *testing.T) 
 		{
 			name:       "invalid config",
 			config:     "rules:\n  - id: bad\n    identity: ip\n    capacity: 0\n",
-			wantReason: "invalid_config",
+			wantReason: gateway.ConfigReasonInvalid,
 			wantMsg:    "startup config invalid; continuing with no rules",
 		},
 		{
 			name:       "missing config",
 			readErr:    errors.New("open config.yaml: no such file or directory"),
-			wantReason: "config_unavailable",
+			wantReason: gateway.ConfigReasonUnavailable,
 			wantMsg:    "startup config unavailable; continuing with no rules",
 		},
 	}
@@ -656,7 +690,7 @@ rules:
 			if !strings.Contains(output, `"msg":"limiter internal error; failing open"`) {
 				t.Errorf("missing fail-open error log: %s", output)
 			}
-			if !strings.Contains(output, `"reason":"limiter_error"`) {
+			if !strings.Contains(output, `"reason":"`+gateway.FailOpenReasonLimiterError+`"`) {
 				t.Errorf("missing fail-open reason in log: %s", output)
 			}
 		})

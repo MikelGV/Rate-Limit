@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/netip"
 	"strings"
 
@@ -103,12 +102,6 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 	default:
 		return limiter.Rule{}, fmt.Errorf("identity %q must be one of %q, %q, or %q", raw.Identity, limiter.IdentityUser, limiter.IdentityIP, limiter.IdentityAPIKey)
 	}
-	if raw.Capacity <= 0 {
-		return limiter.Rule{}, fmt.Errorf("capacity must be positive, got %d", raw.Capacity)
-	}
-	if math.IsNaN(raw.RefillRate) || math.IsInf(raw.RefillRate, 0) || raw.RefillRate <= 0 {
-		return limiter.Rule{}, fmt.Errorf("refill_rate must be a positive number, got %v", raw.RefillRate)
-	}
 	scope := limiter.Scope(raw.Scope)
 	if scope == "" {
 		scope = limiter.ScopeLocal
@@ -123,6 +116,9 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 		Capacity:     raw.Capacity,
 		RefillRate:   raw.RefillRate,
 		Scope:        scope,
+	}
+	if err := rule.Validate(); err != nil {
+		return limiter.Rule{}, err
 	}
 	for j, endpoint := range raw.Endpoints {
 		matcher, err := compileEndpoint(endpoint)

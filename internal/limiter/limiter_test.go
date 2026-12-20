@@ -2,7 +2,9 @@ package limiter
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"sync"
 	"testing"
 	"time"
 )
@@ -21,7 +23,12 @@ func (c *fakeClock) advance(d time.Duration) { c.now = c.now.Add(d) }
 
 func mustCheck(t *testing.T, l *Limiter, checks []Check) Decision {
 	t.Helper()
-	decision, err := l.Check(checks)
+	return mustCheckCap(t, l, DefaultBucketCap, checks)
+}
+
+func mustCheckCap(t *testing.T, l *Limiter, cap int, checks []Check) Decision {
+	t.Helper()
+	decision, err := l.Check(checks, cap)
 	if err != nil {
 		t.Fatalf("Check returned error: %v", err)
 	}
@@ -30,7 +37,12 @@ func mustCheck(t *testing.T, l *Limiter, checks []Check) Decision {
 
 func mustPeek(t *testing.T, l *Limiter, checks []Check) Decision {
 	t.Helper()
-	decision, err := l.Peek(checks)
+	return mustPeekCap(t, l, DefaultBucketCap, checks)
+}
+
+func mustPeekCap(t *testing.T, l *Limiter, cap int, checks []Check) Decision {
+	t.Helper()
+	decision, err := l.Peek(checks, cap)
 	if err != nil {
 		t.Fatalf("Peek returned error: %v", err)
 	}
@@ -39,15 +51,17 @@ func mustPeek(t *testing.T, l *Limiter, checks []Check) Decision {
 
 func seedBucket(l *Limiter, rule Rule, identityKey string, tokens float64, now time.Time) {
 	key := bucketKey{ruleID: rule.ID, identityKey: identityKey}
-	if _, exists := l.buckets[key]; !exists {
-		l.nodes[key] = l.order.PushFront(key)
-	}
-	l.buckets[key] = &bucket{
+	state := &bucket{
 		tokens:     tokens,
 		capacity:   float64(rule.Capacity),
 		refillRate: rule.RefillRate,
 		lastRefill: now,
 	}
+	if _, exists := l.buckets[key]; exists {
+		l.buckets[key] = state
+		return
+	}
+	l.insertLocked(key, state, DefaultBucketCap)
 }
 
 func TestPeekDoesNotConsumeOrCreateBuckets(t *testing.T) {
@@ -199,7 +213,7 @@ func TestRejectedSelectionTieBreaksBySmallestFillRatio(t *testing.T) {
 
 func TestBucketCapEvictsLeastRecentlyUsedAndRecreatedBucketStartsFull(t *testing.T) {
 	clk := newFakeClock()
-	l := New(clk, WithBucketCap(2))
+	l := New(clk)
 	rule := Rule{ID: "r", IdentityType: IdentityIP, Capacity: 2, RefillRate: 0.001, Scope: ScopeLocal}
 	checkA := Check{Rule: rule, IdentityKey: "ip:203.0.113.1"}
 	checkB := Check{Rule: rule, IdentityKey: "ip:203.0.113.2"}
@@ -208,11 +222,11 @@ func TestBucketCapEvictsLeastRecentlyUsedAndRecreatedBucketStartsFull(t *testing
 	// Drain A completely so an evicted bucket can be distinguished from a
 	// stale one by whether the next request is admitted.
 	for i := 0; i < 2; i++ {
-		if decision := mustCheck(t, l, []Check{checkA}); !decision.Allowed {
+		if decision := mustCheckCap(t, l, 2, []Check{checkA}); !decision.Allowed {
 			t.Fatalf("drain request %d = rejected, want allowed", i+1)
 		}
 	}
-	if decision := mustCheck(t, l, []Check{checkB}); !decision.Allowed {
+	if decision := mustCheckCap(t, l, 2, []Check{checkB}); !decision.Allowed {
 		t.Fatalf("request B = rejected, want allowed")
 	}
 	if stats := l.Stats(); stats.ActiveBuckets != 2 || stats.Evictions != 0 {
@@ -221,7 +235,7 @@ func TestBucketCapEvictsLeastRecentlyUsedAndRecreatedBucketStartsFull(t *testing
 
 	// C is new and the table is at cap, so the least-recently-used bucket (A)
 	// is evicted.
-	if decision := mustCheck(t, l, []Check{checkC}); !decision.Allowed {
+	if decision := mustCheckCap(t, l, 2, []Check{checkC}); !decision.Allowed {
 		t.Fatalf("request C = rejected, want allowed")
 	}
 	if stats := l.Stats(); stats.ActiveBuckets != 2 || stats.Evictions != 1 {
@@ -229,7 +243,7 @@ func TestBucketCapEvictsLeastRecentlyUsedAndRecreatedBucketStartsFull(t *testing
 	}
 
 	// Recreating A starts it full, so it is admitted with capacity-1 remaining.
-	recreated := mustCheck(t, l, []Check{checkA})
+	recreated := mustCheckCap(t, l, 2, []Check{checkA})
 	if !recreated.Allowed {
 		t.Fatalf("recreated A = rejected, want allowed from a full bucket")
 	}
@@ -243,23 +257,23 @@ func TestBucketCapEvictsLeastRecentlyUsedAndRecreatedBucketStartsFull(t *testing
 
 func TestBucketCapEvictionUsesRecencyNotInsertionOrder(t *testing.T) {
 	clk := newFakeClock()
-	l := New(clk, WithBucketCap(2))
+	l := New(clk)
 	rule := Rule{ID: "r", IdentityType: IdentityIP, Capacity: 2, RefillRate: 0.001, Scope: ScopeLocal}
 	checkA := Check{Rule: rule, IdentityKey: "ip:203.0.113.1"}
 	checkB := Check{Rule: rule, IdentityKey: "ip:203.0.113.2"}
 	checkC := Check{Rule: rule, IdentityKey: "ip:203.0.113.3"}
 
 	// A is inserted first but used again after B, making B the LRU bucket.
-	if decision := mustCheck(t, l, []Check{checkA}); !decision.Allowed {
+	if decision := mustCheckCap(t, l, 2, []Check{checkA}); !decision.Allowed {
 		t.Fatalf("first A = rejected, want allowed")
 	}
-	if decision := mustCheck(t, l, []Check{checkB}); !decision.Allowed {
+	if decision := mustCheckCap(t, l, 2, []Check{checkB}); !decision.Allowed {
 		t.Fatalf("B = rejected, want allowed")
 	}
-	if decision := mustCheck(t, l, []Check{checkA}); !decision.Allowed {
+	if decision := mustCheckCap(t, l, 2, []Check{checkA}); !decision.Allowed {
 		t.Fatalf("second A = rejected, want allowed")
 	}
-	if decision := mustCheck(t, l, []Check{checkC}); !decision.Allowed {
+	if decision := mustCheckCap(t, l, 2, []Check{checkC}); !decision.Allowed {
 		t.Fatalf("C = rejected, want allowed")
 	}
 	if stats := l.Stats(); stats.ActiveBuckets != 2 || stats.Evictions != 1 {
@@ -267,11 +281,11 @@ func TestBucketCapEvictionUsesRecencyNotInsertionOrder(t *testing.T) {
 	}
 
 	// A must still hold its drained state (rejected), proving B was evicted.
-	if decision := mustCheck(t, l, []Check{checkA}); decision.Allowed {
+	if decision := mustCheckCap(t, l, 2, []Check{checkA}); decision.Allowed {
 		t.Fatalf("A = allowed after C, want rejected; LRU should have evicted B, not A")
 	}
 	// B was evicted and recreated full, not stale with one token left.
-	recreatedB := mustCheck(t, l, []Check{checkB})
+	recreatedB := mustCheckCap(t, l, 2, []Check{checkB})
 	if !recreatedB.Allowed {
 		t.Fatalf("recreated B = rejected, want allowed")
 	}
@@ -280,37 +294,42 @@ func TestBucketCapEvictionUsesRecencyNotInsertionOrder(t *testing.T) {
 	}
 }
 
-func TestSetBucketCapEvictsLeastRecentlyUsed(t *testing.T) {
+func TestLowerBucketCapOnCheckEvictsLeastRecentlyUsed(t *testing.T) {
 	clk := newFakeClock()
-	l := New(clk, WithBucketCap(3))
+	l := New(clk)
 	rule := Rule{ID: "r", IdentityType: IdentityIP, Capacity: 2, RefillRate: 0.001, Scope: ScopeLocal}
 	checkA := Check{Rule: rule, IdentityKey: "ip:203.0.113.1"}
 	checkB := Check{Rule: rule, IdentityKey: "ip:203.0.113.2"}
 	checkC := Check{Rule: rule, IdentityKey: "ip:203.0.113.3"}
 	for _, check := range []Check{checkA, checkB, checkC} {
-		if decision := mustCheck(t, l, []Check{check}); !decision.Allowed {
+		if decision := mustCheckCap(t, l, 3, []Check{check}); !decision.Allowed {
 			t.Fatalf("%s = rejected, want allowed", check.IdentityKey)
 		}
 	}
 
-	l.SetBucketCap(2)
+	if decision := mustCheckCap(t, l, 2, []Check{checkC}); !decision.Allowed {
+		t.Fatalf("C under lower cap = rejected, want allowed")
+	}
 	if stats := l.Stats(); stats.ActiveBuckets != 2 || stats.Evictions != 1 {
 		t.Fatalf("stats after lowering cap = %+v, want active=2 evictions=1", stats)
 	}
 
-	recreatedA := mustCheck(t, l, []Check{checkA})
+	recreatedA := mustCheckCap(t, l, 2, []Check{checkA})
 	if !recreatedA.Allowed || recreatedA.Remaining != 1 {
 		t.Fatalf("recreated A = %+v, want allowed with remaining 1", recreatedA)
+	}
+	if stats := l.Stats(); stats.ActiveBuckets != 2 || stats.Evictions != 2 {
+		t.Fatalf("stats after recreating A = %+v, want active=2 evictions=2", stats)
 	}
 }
 
 func TestRejectedCheckDoesNotCreateOrEvictBuckets(t *testing.T) {
 	clk := newFakeClock()
-	l := New(clk, WithBucketCap(1))
+	l := New(clk)
 	emptyRule := Rule{ID: "r", IdentityType: IdentityIP, Capacity: 1, RefillRate: 0.001, Scope: ScopeLocal}
 	seedBucket(l, emptyRule, "ip:203.0.113.1", 0, clk.Now())
 
-	decision := mustCheck(t, l, []Check{
+	decision := mustCheckCap(t, l, 1, []Check{
 		{Rule: emptyRule, IdentityKey: "ip:203.0.113.1"},
 		{Rule: emptyRule, IdentityKey: "ip:203.0.113.2"},
 	})
@@ -325,23 +344,61 @@ func TestRejectedCheckDoesNotCreateOrEvictBuckets(t *testing.T) {
 	}
 }
 
-func TestInvalidCheckAndCorruptBucketStateReturnErrors(t *testing.T) {
+func TestInvalidCheckAndCorruptBucketReturnErrors(t *testing.T) {
 	clk := newFakeClock()
 	l := New(clk)
 
 	badCapacity := Rule{ID: "bad", IdentityType: IdentityIP, Capacity: 0, RefillRate: 1, Scope: ScopeLocal}
-	if _, err := l.Check([]Check{{Rule: badCapacity, IdentityKey: "ip:203.0.113.7"}}); !errors.Is(err, ErrInvalidCheck) {
+	if _, err := l.Check([]Check{{Rule: badCapacity, IdentityKey: "ip:203.0.113.7"}}, DefaultBucketCap); !errors.Is(err, ErrInvalidCheck) {
 		t.Fatalf("Check invalid capacity error = %v, want ErrInvalidCheck", err)
 	}
 	badRefill := Rule{ID: "bad-refill", IdentityType: IdentityIP, Capacity: 1, RefillRate: math.NaN(), Scope: ScopeLocal}
-	if _, err := l.Peek([]Check{{Rule: badRefill, IdentityKey: "ip:203.0.113.7"}}); !errors.Is(err, ErrInvalidCheck) {
+	if _, err := l.Peek([]Check{{Rule: badRefill, IdentityKey: "ip:203.0.113.7"}}, DefaultBucketCap); !errors.Is(err, ErrInvalidCheck) {
 		t.Fatalf("Peek invalid refill error = %v, want ErrInvalidCheck", err)
 	}
 
 	rule := Rule{ID: "corrupt", IdentityType: IdentityIP, Capacity: 1, RefillRate: 1, Scope: ScopeLocal}
 	seedBucket(l, rule, "ip:203.0.113.7", math.NaN(), clk.Now())
-	if _, err := l.Check([]Check{{Rule: rule, IdentityKey: "ip:203.0.113.7"}}); !errors.Is(err, ErrCorruptState) {
-		t.Fatalf("Check corrupt state error = %v, want ErrCorruptState", err)
+	if _, err := l.Check([]Check{{Rule: rule, IdentityKey: "ip:203.0.113.7"}}, DefaultBucketCap); !errors.Is(err, ErrCorruptBucket) {
+		t.Fatalf("Check corrupt bucket error = %v, want ErrCorruptBucket", err)
+	}
+}
+
+func TestConcurrentChecksAndBucketCapChanges(t *testing.T) {
+	clk := newFakeClock()
+	l := New(clk)
+	rule := Rule{ID: "r", IdentityType: IdentityIP, Capacity: 10, RefillRate: 1, Scope: ScopeLocal}
+	caps := []int{4, 8, 16}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for worker := 0; worker < 8; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				key := fmt.Sprintf("ip:203.0.113.%d", (worker+i)%32)
+				cap := caps[i%len(caps)]
+				if _, err := l.Check([]Check{{Rule: rule, IdentityKey: key}}, cap); err != nil {
+					errs <- err
+					return
+				}
+				if _, err := l.Peek([]Check{{Rule: rule, IdentityKey: key}}, cap); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent limiter call returned error: %v", err)
+	}
+
+	mustCheckCap(t, l, 8, []Check{{Rule: rule, IdentityKey: "ip:203.0.113.99"}})
+	if stats := l.Stats(); stats.ActiveBuckets > 8 {
+		t.Fatalf("ActiveBuckets = %d, want <= 8", stats.ActiveBuckets)
 	}
 }
 
