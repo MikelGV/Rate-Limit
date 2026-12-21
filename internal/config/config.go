@@ -26,6 +26,13 @@ const DefaultControllerTimeout = 500 * time.Millisecond
 // refill window must cover.
 const GlobalRuleMinWindowMultiplier = 10
 
+// Hot-key reporting defaults.
+const (
+	DefaultHotKeyThreshold         = 0.5
+	DefaultHotKeyCooldownIntervals = 3
+	DefaultKReport                 = 1000
+)
+
 // ControllerConfig configures how this instance reaches the controller.
 type ControllerConfig struct {
 	Address string
@@ -35,29 +42,35 @@ type ControllerConfig struct {
 
 // Snapshot is a validated, immutable view of the local YAML config.
 type Snapshot struct {
-	TrustedProxies         []netip.Prefix
-	IPAllowlist            []netip.Prefix
-	Rules                  []limiter.Rule
-	BucketCap              int
-	ClusterSecret          string
-	RejectionLogSampleRate float64
-	SyncInterval           time.Duration
-	InstanceID             string
-	InstanceCountHint      int
-	Controller             ControllerConfig
+	TrustedProxies          []netip.Prefix
+	IPAllowlist             []netip.Prefix
+	Rules                   []limiter.Rule
+	BucketCap               int
+	ClusterSecret           string
+	RejectionLogSampleRate  float64
+	SyncInterval            time.Duration
+	InstanceID              string
+	InstanceCountHint       int
+	Controller              ControllerConfig
+	HotKeyThreshold         float64
+	HotKeyCooldownIntervals int
+	KReport                 int
 }
 
 type rawConfig struct {
-	TrustedProxies         []string       `yaml:"trusted_proxies"`
-	IPAllowlist            []string       `yaml:"ip_allowlist"`
-	Rules                  []rawRule      `yaml:"rules"`
-	BucketCap              *int           `yaml:"bucket_cap"`
-	ClusterSecret          string         `yaml:"cluster_secret"`
-	RejectionLogSampleRate *float64       `yaml:"rejection_log_sample_rate"`
-	SyncInterval           *string        `yaml:"sync_interval"`
-	InstanceID             string         `yaml:"instance_id"`
-	InstanceCountHint      *int           `yaml:"instance_count_hint"`
-	Controller             *rawController `yaml:"controller"`
+	TrustedProxies          []string       `yaml:"trusted_proxies"`
+	IPAllowlist             []string       `yaml:"ip_allowlist"`
+	Rules                   []rawRule      `yaml:"rules"`
+	BucketCap               *int           `yaml:"bucket_cap"`
+	ClusterSecret           string         `yaml:"cluster_secret"`
+	RejectionLogSampleRate  *float64       `yaml:"rejection_log_sample_rate"`
+	SyncInterval            *string        `yaml:"sync_interval"`
+	InstanceID              string         `yaml:"instance_id"`
+	InstanceCountHint       *int           `yaml:"instance_count_hint"`
+	Controller              *rawController `yaml:"controller"`
+	HotKeyThreshold         *float64       `yaml:"hot_key_threshold"`
+	HotKeyCooldownIntervals *int           `yaml:"hot_key_cooldown_intervals"`
+	KReport                 *int           `yaml:"k_report"`
 }
 
 type rawController struct {
@@ -95,12 +108,15 @@ func Parse(data []byte) (*Snapshot, error) {
 	}
 
 	snapshot := &Snapshot{
-		BucketCap:              limiter.DefaultBucketCap,
-		ClusterSecret:          raw.ClusterSecret,
-		RejectionLogSampleRate: 1,
-		SyncInterval:           DefaultSyncInterval,
-		InstanceID:             strings.TrimSpace(raw.InstanceID),
-		InstanceCountHint:      1,
+		BucketCap:               limiter.DefaultBucketCap,
+		ClusterSecret:           raw.ClusterSecret,
+		RejectionLogSampleRate:  1,
+		SyncInterval:            DefaultSyncInterval,
+		InstanceID:              strings.TrimSpace(raw.InstanceID),
+		InstanceCountHint:       1,
+		HotKeyThreshold:         DefaultHotKeyThreshold,
+		HotKeyCooldownIntervals: DefaultHotKeyCooldownIntervals,
+		KReport:                 DefaultKReport,
 	}
 	if raw.SyncInterval != nil {
 		interval, err := time.ParseDuration(strings.TrimSpace(*raw.SyncInterval))
@@ -123,6 +139,25 @@ func Parse(data []byte) (*Snapshot, error) {
 			return nil, fmt.Errorf("bucket_cap must be positive, got %d", *raw.BucketCap)
 		}
 		snapshot.BucketCap = *raw.BucketCap
+	}
+	if raw.HotKeyThreshold != nil {
+		threshold := *raw.HotKeyThreshold
+		if math.IsNaN(threshold) || math.IsInf(threshold, 0) || threshold <= 0 || threshold > 1 {
+			return nil, fmt.Errorf("hot_key_threshold must be in (0, 1], got %v", threshold)
+		}
+		snapshot.HotKeyThreshold = threshold
+	}
+	if raw.HotKeyCooldownIntervals != nil {
+		if *raw.HotKeyCooldownIntervals <= 0 {
+			return nil, fmt.Errorf("hot_key_cooldown_intervals must be positive, got %d", *raw.HotKeyCooldownIntervals)
+		}
+		snapshot.HotKeyCooldownIntervals = *raw.HotKeyCooldownIntervals
+	}
+	if raw.KReport != nil {
+		if *raw.KReport <= 0 {
+			return nil, fmt.Errorf("k_report must be positive, got %d", *raw.KReport)
+		}
+		snapshot.KReport = *raw.KReport
 	}
 	if raw.RejectionLogSampleRate != nil {
 		rate := *raw.RejectionLogSampleRate

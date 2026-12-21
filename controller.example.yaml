@@ -2,10 +2,25 @@
 # "off" mode with an error log and rejects unauthenticated exchange calls.
 #
 # mode: off skips share computation; observe computes and logs shares without
-# serving directives; apply serves directives. The walking skeleton serves the
-# live instance count N and no directives yet.
+# serving directives; apply serves directives. Every mode returns the live
+# instance count N.
 mode: apply
 listen: :9091
 # Shared bearer token; instances send it as grpc metadata authorization.
 token: change-me
 sync_interval: 1s
+
+# Maximum directives returned per exchange, ordered by aggregate demand.
+k_directive: 1000
+
+# Share floor as a fraction of the default share 1/N (default 0.1, so 10% of
+# the default share). Instances below the floor are clamped to it and the
+# remainder is redistributed; shares always sum to 1.
+share_floor: 0.1
+
+# Directive lifetime in sync intervals (default 3). After it expires the
+# instance falls back to the default share.
+directive_ttl_intervals: 3
+
+# Demand EWMA time constant in sync intervals (default 3).
+ewma_intervals: 3

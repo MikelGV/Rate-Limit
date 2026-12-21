@@ -134,8 +134,15 @@ func TestGlobalRuleUsesHintBeforeExchangeAndCachesReturnedN(t *testing.T) {
 	if requests[0].GetInstanceId() != "gateway-a" {
 		t.Fatalf("instance_id = %q, want gateway-a", requests[0].GetInstanceId())
 	}
-	if requests[0].GetReport() == nil || len(requests[0].GetReport().GetHotKeys()) != 0 {
-		t.Fatalf("heartbeat report = %+v, want empty report", requests[0].GetReport())
+	hotKeys := requests[0].GetReport().GetHotKeys()
+	if len(hotKeys) != 1 {
+		t.Fatalf("hot-key report = %+v, want one drained key", requests[0].GetReport())
+	}
+	if hotKeys[0].GetRuleId() != "sustained" || hotKeys[0].GetAllowed() != 11 || hotKeys[0].GetRejected() != 2 {
+		t.Fatalf("hot key = %+v, want sustained allowed=11 rejected=2", hotKeys[0])
+	}
+	if hotKeys[0].GetKeyToken() == "" || hotKeys[0].GetKeyToken() == "ip:203.0.113.7" {
+		t.Fatalf("key token = %q, want a derived opaque token", hotKeys[0].GetKeyToken())
 	}
 	if got := sys.gateway.InstanceCount(); got != 1 {
 		t.Fatalf("cached instance count = %d, want 1", got)
@@ -237,8 +244,11 @@ func TestGatewayControllerIntegrationScaleEventsUpdateN(t *testing.T) {
 	}
 	if requests := recorder.snapshot(); len(requests) != 1 ||
 		requests[0].GetInstanceId() != "gateway-a" ||
-		len(requests[0].GetReport().GetHotKeys()) != 0 {
+		len(requests[0].GetReport().GetHotKeys()) != 1 {
 		t.Fatalf("recorded exchange requests = %+v", requests)
+	}
+	if hotKey := recorder.snapshot()[0].GetReport().GetHotKeys()[0]; hotKey.GetAllowed() != 11 || hotKey.GetRejected() != 0 {
+		t.Fatalf("hot key = %+v, want sustained allowed=11 rejected=0", hotKey)
 	}
 
 	// Scale out: another instance heartbeats and N becomes 2 on the next
