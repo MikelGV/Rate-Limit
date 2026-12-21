@@ -8,14 +8,26 @@ bucket_cap: 100000
 # traffic. Rotating it deliberately resets correlation with existing state.
 cluster_secret: change-me
 
-# Control-plane reporting. Every sync interval the instance sends a heartbeat
-# (empty report) to the controller and receives the live instance count N.
-# Global rules use the default refill share 1/N until directives exist.
+# Control-plane reporting. Every sync interval the instance sends a hot-key
+# report (empty when there are no hot keys) and receives the live instance
+# count N plus directives. Global rules use the default refill share 1/N until
+# directives exist.
 sync_interval: 1s
 instance_id: gateway-1
 # Used for default shares before the first successful controller exchange.
 # Defaults to 1.
 instance_count_hint: 1
+
+# A global-rule bucket is hot while its fill ratio is below this threshold
+# (default 0.5) or it rejected a request since the last report. It stays hot
+# until it has been above the threshold for hot_key_cooldown_intervals
+# consecutive reports (default 3).
+hot_key_threshold: 0.5
+hot_key_cooldown_intervals: 3
+# Maximum hot keys per report, ordered by local demand. Keys beyond the cap
+# stay on the default share on this instance. Defaults to 1000.
+k_report: 1000
+
 controller:
   address: 127.0.0.1:9091
   token: change-me

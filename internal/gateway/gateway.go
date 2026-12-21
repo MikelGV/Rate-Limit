@@ -73,6 +73,9 @@ type Stats struct {
 	FailOpenTotal        uint64
 	ConfigVersion        uint64
 	ConfigReloadFailures uint64
+	HotKeys              int
+	ActiveDirectives     int
+	GlobalSyncAgeSeconds float64
 }
 
 // Gateway is the assembled HTTP gateway: config reload, identity extraction,
@@ -97,11 +100,16 @@ type Gateway struct {
 	lastPoll    time.Time
 	configBytes []byte
 
-	controlMu     sync.RWMutex
-	hasSynced     bool
-	instanceCount int
-	directives    map[directiveKey]directiveEntry
-	syncCallMu    sync.Mutex
+	hotTracker  *hotKeyTracker
+	hotKeyGauge atomic.Int64
+
+	controlMu       sync.RWMutex
+	hasSynced       bool
+	instanceCount   int
+	directives      map[directiveKey]directiveEntry
+	overCapKeys     map[directiveKey]struct{}
+	lastSyncSuccess time.Time
+	syncCallMu      sync.Mutex
 }
 
 type directiveKey struct {
@@ -137,42 +145,73 @@ func New(opts Options) *Gateway {
 	registry.EnsureFailOpenReason(FailOpenReasonLimiterError)
 	registry.SetConfigVersion(0)
 	g := &Gateway{
-		clock:         clk,
-		source:        opts.ConfigSource,
-		logger:        logger,
-		validator:     validator,
-		limiter:       limiterCore,
-		clusterSecret: opts.ClusterSecret,
-		controlClient: opts.ControlPlane,
-		metrics:       registry,
-		instanceCount: 1,
-		directives:    make(map[directiveKey]directiveEntry),
+		clock:           clk,
+		source:          opts.ConfigSource,
+		logger:          logger,
+		validator:       validator,
+		limiter:         limiterCore,
+		clusterSecret:   opts.ClusterSecret,
+		controlClient:   opts.ControlPlane,
+		metrics:         registry,
+		hotTracker:      newHotKeyTracker(),
+		instanceCount:   1,
+		directives:      make(map[directiveKey]directiveEntry),
+		overCapKeys:     make(map[directiveKey]struct{}),
+		lastSyncSuccess: clk.Now(),
 	}
 	g.snapshot.Store(&config.Snapshot{
-		BucketCap:              limiter.DefaultBucketCap,
-		RejectionLogSampleRate: 1,
+		BucketCap:               limiter.DefaultBucketCap,
+		RejectionLogSampleRate:  1,
+		HotKeyThreshold:         config.DefaultHotKeyThreshold,
+		HotKeyCooldownIntervals: config.DefaultHotKeyCooldownIntervals,
+		KReport:                 config.DefaultKReport,
 	})
 	g.lastPoll = clk.Now()
 	g.pollConfig(true)
 	return g
 }
 
-// Stats returns the current active-bucket, eviction, fail-open, and config
-// health counts.
+// Stats returns the current active-bucket, eviction, fail-open, config, and
+// global-layer health counts.
 func (g *Gateway) Stats() Stats {
+	limiterStats := g.limiter.Stats()
+	now := g.clock.Now()
+	g.controlMu.RLock()
+	activeDirectives := 0
+	for _, entry := range g.directives {
+		if now.Before(entry.expiresAt) {
+			activeDirectives++
+		}
+	}
+	lastSync := g.lastSyncSuccess
+	g.controlMu.RUnlock()
+	syncAge := 0.0
+	if !lastSync.IsZero() {
+		syncAge = now.Sub(lastSync).Seconds()
+		if syncAge < 0 {
+			syncAge = 0
+		}
+	}
 	return Stats{
-		Stats:                g.limiter.Stats(),
+		Stats:                limiterStats,
 		FailOpenTotal:        g.failOpenTotal.Load(),
 		ConfigVersion:        g.configVersion.Load(),
 		ConfigReloadFailures: g.configReloadFailures.Load(),
+		HotKeys:              int(g.hotKeyGauge.Load()),
+		ActiveDirectives:     activeDirectives,
+		GlobalSyncAgeSeconds: syncAge,
 	}
 }
 
 // Metrics returns the current metrics in Prometheus text exposition format.
 func (g *Gateway) Metrics() string {
 	var buf bytes.Buffer
-	limiterStats := g.limiter.Stats()
-	g.metrics.WritePrometheus(&buf, limiterStats.ActiveBuckets, limiterStats.Evictions)
+	stats := g.Stats()
+	g.metrics.WritePrometheus(&buf, stats.ActiveBuckets, stats.Evictions, metrics.GlobalStats{
+		HotKeys:              stats.HotKeys,
+		ActiveDirectives:     stats.ActiveDirectives,
+		GlobalSyncAgeSeconds: stats.GlobalSyncAgeSeconds,
+	})
 	return buf.String()
 }
 
@@ -299,11 +338,12 @@ func (g *Gateway) SyncOnce(ctx context.Context) {
 	if timeout <= 0 {
 		timeout = config.DefaultControllerTimeout
 	}
+	report := g.buildReport(snapshot)
 	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	resp, err := g.controlClient.Exchange(callCtx, &controlpb.ExchangeRequest{
 		InstanceId: snapshot.InstanceID,
-		Report:     &controlpb.Report{},
+		Report:     &controlpb.Report{HotKeys: report},
 	})
 	now := g.clock.Now()
 	if err == nil && callCtx.Err() != nil {
@@ -322,12 +362,75 @@ func (g *Gateway) SyncOnce(ctx context.Context) {
 	g.applyGlobalRefillRates(snapshot, now)
 }
 
+// buildReport turns this instance's hot-key tracker state into a capped report
+// and records which hot keys fell outside K_report so they stay on the default
+// share until they are reported again.
+func (g *Gateway) buildReport(snapshot *config.Snapshot) []*controlpb.HotKeyUsage {
+	if snapshot == nil {
+		return nil
+	}
+	activeGlobal := make(map[string]struct{}, len(snapshot.Rules))
+	for _, rule := range snapshot.Rules {
+		if rule.Scope == limiter.ScopeGlobal && rule.EffectiveMode() != limiter.RuleModeOff {
+			activeGlobal[rule.ID] = struct{}{}
+		}
+	}
+	var fillRatio func(ruleID, identityKey string) (float64, bool)
+	if inspector, ok := g.limiter.(interface {
+		FillRatio(ruleID, identityKey string) (float64, bool)
+	}); ok {
+		fillRatio = inspector.FillRatio
+	}
+	threshold := snapshot.HotKeyThreshold
+	if threshold <= 0 {
+		threshold = config.DefaultHotKeyThreshold
+	}
+	cooldown := snapshot.HotKeyCooldownIntervals
+	if cooldown <= 0 {
+		cooldown = config.DefaultHotKeyCooldownIntervals
+	}
+	samples := g.hotTracker.report(activeGlobal, fillRatio, threshold, cooldown)
+	limit := snapshot.KReport
+	if limit <= 0 {
+		limit = config.DefaultKReport
+	}
+	reported := samples
+	var capped []hotKeySample
+	if len(samples) > limit {
+		reported = samples[:limit]
+		capped = samples[limit:]
+	}
+	secret := g.clusterSecretFor(snapshot)
+	report := make([]*controlpb.HotKeyUsage, 0, len(reported))
+	for _, sample := range reported {
+		report = append(report, &controlpb.HotKeyUsage{
+			RuleId:   sample.ruleID,
+			KeyToken: keytoken.Derive(secret, sample.identityKey),
+			Allowed:  sample.allowed,
+			Rejected: sample.rejected,
+		})
+	}
+	overCap := make(map[directiveKey]struct{}, len(capped))
+	for _, sample := range capped {
+		overCap[directiveKey{
+			ruleID:   sample.ruleID,
+			keyToken: keytoken.Derive(secret, sample.identityKey),
+		}] = struct{}{}
+	}
+	g.controlMu.Lock()
+	g.overCapKeys = overCap
+	g.controlMu.Unlock()
+	g.hotKeyGauge.Store(int64(len(report)))
+	return report
+}
+
 func (g *Gateway) applyExchangeResponse(resp *controlpb.ExchangeResponse, now time.Time) {
 	g.controlMu.Lock()
 	defer g.controlMu.Unlock()
 	if resp == nil {
 		return
 	}
+	g.lastSyncSuccess = now
 	if resp.InstanceCount > 0 {
 		g.instanceCount = int(resp.InstanceCount)
 	}
@@ -369,7 +472,13 @@ func (g *Gateway) shareFor(rule limiter.Rule, identityKey string, snapshot *conf
 		n = 1
 	}
 	share := 1 / float64(n)
-	if entry, ok := g.directives[directiveKey{ruleID: rule.ID, keyToken: token}]; ok && now.Before(entry.expiresAt) {
+	key := directiveKey{ruleID: rule.ID, keyToken: token}
+	if _, capped := g.overCapKeys[key]; capped {
+		// A hot key beyond K_report is not coordinated this interval and stays
+		// on the default share even if a stale directive is still present.
+		return share
+	}
+	if entry, ok := g.directives[key]; ok && now.Before(entry.expiresAt) {
 		share = entry.share
 	}
 	return share
@@ -549,6 +658,7 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 				g.failOpen(FailOpenReasonLimiterError, err)
 				limiterFailed = true
 			} else if !decision.Allowed {
+				g.recordGlobalOutcomes(preAuth, false)
 				g.recordDecisions(preAuth, decisionOutcomeRejected)
 				g.logRejection(snapshot, decision, preAuth, normalizedPath)
 				writeRateLimited(w, decision)
@@ -611,11 +721,13 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 				return
 			}
 			if !decision.Allowed {
+				g.recordGlobalOutcomes(enforced, false)
 				g.recordDecisions(enforced, decisionOutcomeRejected)
 				g.logRejection(snapshot, decision, enforced, normalizedPath)
 				writeRateLimited(w, decision)
 				return
 			}
+			g.recordGlobalOutcomes(enforced, true)
 			g.recordDecisions(enforced, decisionOutcomeAllowed)
 			hasEnforcedDecision = true
 		}
@@ -632,6 +744,7 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 			// Check already consumed tokens for a would-be-allowed shadow
 			// simulation and left buckets untouched for a would-be-rejection.
 			// Either way the request passes; shadow rules never affect headers.
+			g.recordGlobalOutcomes(shadow, shadowDecision.Allowed)
 			if !shadowDecision.Allowed {
 				g.recordWouldRejects(shadow)
 				g.logWouldReject(snapshot, shadowDecision, shadow, normalizedPath)
@@ -647,6 +760,18 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 
 func (g *Gateway) observeCheckDuration(start time.Time) {
 	g.metrics.ObserveCheckDuration(g.clock.Now().Sub(start).Seconds())
+}
+
+// recordGlobalOutcomes accumulates demand for global-rule buckets in memory on
+// the request path. The background reporter reads and resets it later; no
+// network work happens here.
+func (g *Gateway) recordGlobalOutcomes(checks []limiter.Check, allowed bool) {
+	for _, check := range checks {
+		if check.Rule.Scope != limiter.ScopeGlobal {
+			continue
+		}
+		g.hotTracker.record(check.Rule.ID, check.IdentityKey, allowed)
+	}
 }
 
 func (g *Gateway) recordDecisions(checks []limiter.Check, outcome string) {

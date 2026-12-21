@@ -23,6 +23,13 @@ type decisionLabel struct {
 	outcome string
 }
 
+// GlobalStats are gateway control-plane health values supplied at scrape time.
+type GlobalStats struct {
+	HotKeys              int
+	ActiveDirectives     int
+	GlobalSyncAgeSeconds float64
+}
+
 // Registry collects gateway metrics safely across concurrent requests.
 type Registry struct {
 	mu sync.Mutex
@@ -115,8 +122,9 @@ func (r *Registry) IncConfigReloadFailure() {
 }
 
 // WritePrometheus writes the current metrics snapshot in Prometheus text
-// format. activeBuckets and evictions are supplied by the limiter snapshot.
-func (r *Registry) WritePrometheus(buf *bytes.Buffer, activeBuckets int, evictions uint64) {
+// format. activeBuckets and evictions are supplied by the limiter snapshot;
+// global values come from the control-plane state at scrape time.
+func (r *Registry) WritePrometheus(buf *bytes.Buffer, activeBuckets int, evictions uint64, global GlobalStats) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -178,6 +186,18 @@ func (r *Registry) WritePrometheus(buf *bytes.Buffer, activeBuckets int, evictio
 	buf.WriteString("# HELP ratelimit_config_reload_failures_total Total failed config loads or reloads.\n")
 	buf.WriteString("# TYPE ratelimit_config_reload_failures_total counter\n")
 	fmt.Fprintf(buf, "ratelimit_config_reload_failures_total %d\n", r.configReloadFailures)
+
+	buf.WriteString("# HELP ratelimit_hot_keys Number of hot keys reported in the last exchange.\n")
+	buf.WriteString("# TYPE ratelimit_hot_keys gauge\n")
+	fmt.Fprintf(buf, "ratelimit_hot_keys %d\n", global.HotKeys)
+
+	buf.WriteString("# HELP ratelimit_directives_active Number of unexpired directives held for this instance.\n")
+	buf.WriteString("# TYPE ratelimit_directives_active gauge\n")
+	fmt.Fprintf(buf, "ratelimit_directives_active %d\n", global.ActiveDirectives)
+
+	buf.WriteString("# HELP ratelimit_global_sync_age_seconds Time since the last successful report/directive exchange.\n")
+	buf.WriteString("# TYPE ratelimit_global_sync_age_seconds gauge\n")
+	fmt.Fprintf(buf, "ratelimit_global_sync_age_seconds %s\n", formatFloat(global.GlobalSyncAgeSeconds))
 }
 
 func sortedKeys(m map[string]uint64) []string {

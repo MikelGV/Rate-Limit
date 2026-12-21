@@ -225,6 +225,31 @@ func (l *Limiter) PruneRules(keep map[string]struct{}) {
 	}
 }
 
+// FillRatio returns the current fill ratio of an existing bucket after lazy
+// refill at the current clock time. The second result is false when no bucket
+// exists for ruleID and identityKey. It does not mutate the stored bucket.
+func (l *Limiter) FillRatio(ruleID, identityKey string) (float64, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	existing := l.buckets[bucketKey{ruleID: ruleID, identityKey: identityKey}]
+	if existing == nil {
+		return 0, false
+	}
+	if err := validateBucket(*existing); err != nil {
+		return 0, false
+	}
+	state := *existing
+	refill(&state, l.clock.Now())
+	ratio := fillRatio(&state)
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	return ratio, true
+}
+
 // UpdateRefillRates applies new refill rates to existing buckets at now. A
 // bucket refills at its previous rate up to now and then switches to the rate
 // returned by rateFor for its identity key, without changing its token count.
