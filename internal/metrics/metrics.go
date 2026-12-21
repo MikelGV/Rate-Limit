@@ -200,7 +200,7 @@ func (r *Registry) WritePrometheus(buf *bytes.Buffer, activeBuckets int, evictio
 	buf.WriteString("# TYPE ratelimit_global_sync_age_seconds gauge\n")
 	fmt.Fprintf(buf, "ratelimit_global_sync_age_seconds %s\n", formatFloat(global.GlobalSyncAgeSeconds))
 
-	buf.WriteString("# HELP ratelimit_directives_stale Whether directives have been stale longer than the alert threshold.\n")
+	buf.WriteString("# HELP ratelimit_directives_stale Whether an enabled global rule has gone more than 10 sync intervals without a successful controller exchange.\n")
 	buf.WriteString("# TYPE ratelimit_directives_stale gauge\n")
 	stale := 0
 	if global.DirectivesStale {

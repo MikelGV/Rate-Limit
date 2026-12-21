@@ -199,12 +199,8 @@ func (g *Gateway) Stats() Stats {
 		}
 	}
 	stale := false
-	if g.controlClient != nil && hasActiveGlobalRule(snapshot) {
-		interval := config.DefaultSyncInterval
-		if snapshot != nil && snapshot.SyncInterval > 0 {
-			interval = snapshot.SyncInterval
-		}
-		stale = syncAge > float64(StaleDirectiveSyncIntervals)*interval.Seconds()
+	if g.controlClient != nil && hasEnabledGlobalRule(snapshot) {
+		stale = syncAge > float64(StaleDirectiveSyncIntervals)*syncIntervalFor(snapshot).Seconds()
 	}
 	return Stats{
 		Stats:                limiterStats,
@@ -218,7 +214,7 @@ func (g *Gateway) Stats() Stats {
 	}
 }
 
-func hasActiveGlobalRule(snapshot *config.Snapshot) bool {
+func hasEnabledGlobalRule(snapshot *config.Snapshot) bool {
 	if snapshot == nil {
 		return false
 	}
@@ -623,7 +619,10 @@ func (g *Gateway) runReporter(ctx context.Context) {
 }
 
 func (g *Gateway) currentSyncInterval() time.Duration {
-	snapshot := g.snapshot.Load()
+	return syncIntervalFor(g.snapshot.Load())
+}
+
+func syncIntervalFor(snapshot *config.Snapshot) time.Duration {
 	if snapshot != nil && snapshot.SyncInterval > 0 {
 		return snapshot.SyncInterval
 	}

@@ -34,15 +34,22 @@ func exchangeHotKeys(t *testing.T, svc *controller.Service, instanceID string, k
 	return resp
 }
 
-func directiveShare(t *testing.T, resp *controlpb.ExchangeResponse, keyToken string) float64 {
-	t.Helper()
+func findDirectiveShare(resp *controlpb.ExchangeResponse, keyToken string) (float64, bool) {
 	for _, directive := range resp.GetDirectives() {
 		if directive.GetKeyToken() == keyToken {
-			return directive.GetShare()
+			return directive.GetShare(), true
 		}
 	}
-	t.Fatalf("no directive for key token %q in %+v", keyToken, resp.GetDirectives())
-	return 0
+	return 0, false
+}
+
+func directiveShare(t *testing.T, resp *controlpb.ExchangeResponse, keyToken string) float64 {
+	t.Helper()
+	share, ok := findDirectiveShare(resp, keyToken)
+	if !ok {
+		t.Fatalf("no directive for key token %q in %+v", keyToken, resp.GetDirectives())
+	}
+	return share
 }
 
 func approxEqual(a, b, tolerance float64) bool {

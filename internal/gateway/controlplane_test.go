@@ -31,6 +31,25 @@ func (f controlFunc) Exchange(ctx context.Context, req *controlpb.ExchangeReques
 	return f(ctx, req)
 }
 
+type restartableController struct {
+	controlpb.UnimplementedControlPlaneServer
+	mu      sync.RWMutex
+	service *controller.Service
+}
+
+func (c *restartableController) Exchange(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error) {
+	c.mu.RLock()
+	svc := c.service
+	c.mu.RUnlock()
+	return svc.Exchange(ctx, req)
+}
+
+func (c *restartableController) Restart(svc *controller.Service) {
+	c.mu.Lock()
+	c.service = svc
+	c.mu.Unlock()
+}
+
 type gatewayRecordingInterceptor struct {
 	mu       sync.Mutex
 	requests []*controlpb.ExchangeRequest
@@ -358,6 +377,89 @@ func TestSyncFailuresAreMissedIntervalsWithNoRequestPathImpact(t *testing.T) {
 	})
 }
 
+func TestGatewayRebuildsDirectivesAfterControllerRestart(t *testing.T) {
+	clk := newFakeClock(time.Unix(1_700_000_000, 0).UTC())
+	controllerCfg := controller.Config{
+		Mode:         controller.ModeApply,
+		SyncInterval: time.Second,
+		Token:        "shared-secret",
+	}
+	wrapper := &restartableController{service: controller.New(controllerCfg, controller.Options{Clock: clk})}
+	lis := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer(grpc.UnaryInterceptor(controlplane.AuthUnaryInterceptor("shared-secret")))
+	controlpb.RegisterControlPlaneServer(server, wrapper)
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = lis.Close()
+	})
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient returned error: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	client := controlplane.NewClient(controlpb.NewControlPlaneClient(conn), "shared-secret")
+
+	config := `
+sync_interval: 1s
+instance_id: gateway-a
+instance_count_hint: 2
+cluster_secret: test-cluster-secret
+controller:
+  token: shared-secret
+  timeout: 250ms
+rules:
+  - id: sustained
+    identity: ip
+    capacity: 10
+    refill_rate: 1
+    scope: global
+    mode: enforce
+`
+	sys := newTestSystemWithSourceWithClock(t, clk, &memorySource{contents: []byte(config)}, gateway.Options{ControlPlane: client})
+	ctx := context.Background()
+	const ip = "203.0.113.7"
+	for i := 0; i < 10; i++ {
+		if rec := sys.requestFrom(ip, "/"); rec.Code != http.StatusOK {
+			t.Fatalf("drain request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	if rec := sys.requestFrom(ip, "/"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("post-drain status = %d, want 429", rec.Code)
+	}
+	sys.advance(time.Second)
+	sys.gateway.SyncOnce(ctx)
+	if got := sys.gateway.InstanceCount(); got != 1 {
+		t.Fatalf("N after first exchange = %d, want 1", got)
+	}
+	if got := sys.gateway.Stats().ActiveDirectives; got != 1 {
+		t.Fatalf("active directives after first exchange = %d, want 1", got)
+	}
+
+	// Record fresh demand, then restart the controller with empty soft state.
+	sys.advance(time.Second)
+	if rec := sys.requestFrom(ip, "/"); rec.Code != http.StatusOK {
+		t.Fatalf("request before restart status = %d, want 200", rec.Code)
+	}
+	wrapper.Restart(controller.New(controllerCfg, controller.Options{Clock: clk}))
+
+	sys.advance(time.Second)
+	sys.gateway.SyncOnce(ctx)
+	// A response with no directives would clear the table; one directive means
+	// the restarted controller rebuilt it from the gateway's report.
+	if got := sys.gateway.Stats().ActiveDirectives; got != 1 {
+		t.Fatalf("active directives after controller restart = %d, want 1 rebuilt from report", got)
+	}
+	if got := sys.gateway.InstanceCount(); got != 1 {
+		t.Fatalf("N after controller restart = %d, want 1", got)
+	}
+	if rec := sys.requestFrom(ip, "/"); rec.Code != http.StatusOK {
+		t.Fatalf("request after controller restart status = %d, want 200", rec.Code)
+	}
+}
+
 func TestControllerOutageKeepsDirectivesUntilTTLThenFallsBackToDefaultShares(t *testing.T) {
 	const config = `
 sync_interval: 1s
@@ -496,7 +598,7 @@ rules:
 	}
 }
 
-func TestScaleEventsUpdateNAndDefaultSharesWithinThreeIntervals(t *testing.T) {
+func TestScaleEventsUpdateNAndDefaultShares(t *testing.T) {
 	clk := newFakeClock(time.Unix(1_700_000_000, 0).UTC())
 	controllerCfg := controller.Config{
 		Mode:         controller.ModeApply,
@@ -557,14 +659,18 @@ rules:
 		t.Fatalf("reset at N=2 = %q, want 20", got)
 	}
 
-	// Scale in: gateway-b stops reporting. Within about 3 sync intervals it
-	// expires and N and the default share return to 1.
+	// Scale in: gateway-b stops reporting. It stays live for 3 sync intervals
+	// and expires on the 4th exchange, returning N and the default share to 1.
 	for i := 0; i < 4; i++ {
 		sys.advance(time.Second)
 		sys.gateway.SyncOnce(ctx)
-	}
-	if got := sys.gateway.InstanceCount(); got != 1 {
-		t.Fatalf("N after scale in = %d, want 1", got)
+		wantN := 2
+		if i == 3 {
+			wantN = 1
+		}
+		if got := sys.gateway.InstanceCount(); got != wantN {
+			t.Fatalf("N after %d interval(s) of scale in = %d, want %d", i+1, got, wantN)
+		}
 	}
 	if got := rejectedReset("203.0.113.3"); got != "10" {
 		t.Fatalf("reset after scale in = %q, want 10", got)

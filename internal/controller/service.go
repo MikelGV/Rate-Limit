@@ -81,15 +81,14 @@ func New(cfg Config, opts Options) *Service {
 		lastSeen: make(map[string]time.Time),
 		keys:     make(map[reportKey]*keyDemand),
 	}
-	service.applyConfigLocked(cfg)
+	service.applyConfig(cfg)
 	return service
 }
 
-// applyConfigLocked applies the reloadable parts of cfg. A zero value means the
-// default for numeric fields; an empty mode means off, matching ParseConfig. An
-// unrecognised mode is ignored so a direct call cannot disable a running
-// controller by accident.
-func (s *Service) applyConfigLocked(cfg Config) {
+// applyConfig applies the startup config. A zero value means the default for
+// numeric fields; an empty or unrecognised mode falls back to off so a new
+// service never sends directives without a valid configuration.
+func (s *Service) applyConfig(cfg Config) {
 	interval := cfg.SyncInterval
 	if interval <= 0 {
 		interval = DefaultSyncInterval
@@ -110,13 +109,12 @@ func (s *Service) applyConfigLocked(cfg Config) {
 	if ewmaIntervals <= 0 {
 		ewmaIntervals = DefaultEWMAIntervals
 	}
-
-	switch cfg.Mode {
-	case ModeOff, ModeObserve, ModeApply:
-		s.mode = cfg.Mode
-	case "":
-		s.mode = ModeOff
+	mode, ok := normalizeMode(cfg.Mode)
+	if !ok {
+		mode = ModeOff
 	}
+
+	s.mode = mode
 	s.syncInterval = interval
 	s.livenessWindow = LivenessIntervals * interval
 	s.kDirective = kDirective
@@ -125,17 +123,22 @@ func (s *Service) applyConfigLocked(cfg Config) {
 	s.ewmaTau = float64(ewmaIntervals) * interval.Seconds()
 }
 
-// Reload applies the reloadable fields of cfg: mode and the share-computation
-// tunables. The listen address and bearer token are fixed at startup. Existing
-// soft state is kept, so switching back to apply resumes from the last reports.
+// Reload changes the controller mode. An empty mode means off; an unrecognised
+// mode is ignored so a bad direct call cannot change a running controller.
+// The listen address, bearer token, sync interval, and share tunables are
+// fixed at startup. Existing soft state is kept, so switching back to apply
+// resumes from the last reports.
 func (s *Service) Reload(cfg Config) {
+	mode, ok := normalizeMode(cfg.Mode)
+	if !ok {
+		return
+	}
 	s.mu.Lock()
 	previous := s.mode
-	s.applyConfigLocked(cfg)
-	current := s.mode
+	s.mode = mode
 	s.mu.Unlock()
-	if previous != current {
-		s.logger.Info("controller mode changed", "from", string(previous), "to", string(current))
+	if previous != mode {
+		s.logger.Info("controller mode changed", "from", string(previous), "to", string(mode))
 	}
 }
 
