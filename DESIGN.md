@@ -342,6 +342,7 @@ Metric labels use rule and outcome only. Never label by user, IP, or key, to avo
 |`ratelimit_failopen_total{reason}`|Times protection was bypassed|
 |`ratelimit_config_version`, `ratelimit_config_reload_failures_total`|Config health and instance skew|
 |`ratelimit_global_sync_age_seconds`|Time since the last successful report/directive exchange|
+|`ratelimit_directives_stale`|Whether an enabled global rule has gone more than 10 sync intervals without a successful exchange|
 |`ratelimit_hot_keys`, `ratelimit_directives_active`|Size of the coordinated key set and the directive table|
 |`ratelimit_controller_instances_reporting`|Controller-side: how many instances are reporting|
 |`ratelimit_global_overshoot_ratio{rule}` (histogram)|Experiment metric: admitted rate vs. limit for hot keys, observed per interval|

@@ -28,6 +28,9 @@ const (
 const (
 	// DefaultListen is the controller's default gRPC listen address.
 	DefaultListen = ":9091"
+	// ConfigPollInterval is how often the controller re-reads its local YAML
+	// config to pick up mode changes.
+	ConfigPollInterval = 2 * time.Second
 	// DefaultSyncInterval is the fixed report/directive interval.
 	DefaultSyncInterval = time.Second
 	// LivenessIntervals is how many sync intervals an instance stays live
@@ -96,13 +99,8 @@ func ParseConfig(data []byte) (Config, error) {
 	}
 
 	cfg := DefaultConfig()
-	mode := Mode(strings.TrimSpace(raw.Mode))
-	if mode == "" {
-		mode = ModeOff
-	}
-	switch mode {
-	case ModeOff, ModeObserve, ModeApply:
-	default:
+	mode, valid := normalizeMode(Mode(raw.Mode))
+	if !valid {
 		return Config{}, fmt.Errorf("mode %q must be one of %q, %q, or %q", raw.Mode, ModeOff, ModeObserve, ModeApply)
 	}
 	cfg.Mode = mode
@@ -156,6 +154,34 @@ func ParseConfig(data []byte) (Config, error) {
 	return cfg, nil
 }
 
+// normalizeMode validates a controller mode. An empty mode means off.
+func normalizeMode(mode Mode) (Mode, bool) {
+	switch Mode(strings.TrimSpace(string(mode))) {
+	case "", ModeOff:
+		return ModeOff, true
+	case ModeObserve:
+		return ModeObserve, true
+	case ModeApply:
+		return ModeApply, true
+	default:
+		return "", false
+	}
+}
+
+// readConfig reads and validates the controller config, returning the failure
+// reason ("config_unavailable" or "invalid_config") used by logs.
+func readConfig(path string) (Config, string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, "config_unavailable", err
+	}
+	cfg, err := ParseConfig(data)
+	if err != nil {
+		return Config{}, "invalid_config", err
+	}
+	return cfg, "", nil
+}
+
 // LoadConfig reads the controller config file. Missing or invalid config
 // leaves the controller in off mode with an error log instead of serving an
 // unsafe configuration.
@@ -164,17 +190,29 @@ func LoadConfig(path string, logger *slog.Logger) Config {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	data, err := os.ReadFile(path)
+	cfg, reason, err := readConfig(path)
 	if err != nil {
-		logger.Error("controller config unavailable; starting in off mode",
-			"reason", "config_unavailable", "path", path, "error", err)
-		return fallback
-	}
-	cfg, err := ParseConfig(data)
-	if err != nil {
-		logger.Error("controller config invalid; starting in off mode",
-			"reason", "invalid_config", "path", path, "error", err)
+		logger.Error("controller config unavailable or invalid; starting in off mode",
+			"reason", reason, "path", path, "error", err)
 		return fallback
 	}
 	return cfg
+}
+
+// ReloadFromFile re-reads and validates the controller config, then applies its
+// mode to svc. A read or parse failure keeps the current mode and reports
+// false. The listen address, bearer token, sync interval, and share tunables
+// are fixed at startup and are not reloaded.
+func ReloadFromFile(path string, svc *Service, logger *slog.Logger) bool {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	cfg, reason, err := readConfig(path)
+	if err != nil {
+		logger.Error("controller config reload failed; keeping current mode",
+			"reason", reason, "path", path, "error", err)
+		return false
+	}
+	svc.Reload(cfg)
+	return true
 }
