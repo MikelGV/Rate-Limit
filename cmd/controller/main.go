@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -44,6 +45,18 @@ func main() {
 	go func() {
 		<-ctx.Done()
 		server.GracefulStop()
+	}()
+	go func() {
+		ticker := time.NewTicker(controller.ConfigPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				controller.ReloadFromFile(*configPath, service, logger)
+			}
+		}
 	}()
 
 	logger.Info("controller listening", "addr", listener.Addr().String(), "mode", string(cfg.Mode), "sync_interval", cfg.SyncInterval.String(), "config", *configPath)

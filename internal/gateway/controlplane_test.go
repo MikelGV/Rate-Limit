@@ -2,10 +2,12 @@ package gateway_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/MikelGV/Rate-Limit/internal/controlpb"
 	"github.com/MikelGV/Rate-Limit/internal/controlplane"
 	"github.com/MikelGV/Rate-Limit/internal/gateway"
+	"github.com/MikelGV/Rate-Limit/internal/keytoken"
 )
 
 type controlFunc func(context.Context, *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error)
@@ -300,16 +303,21 @@ func TestSyncFailuresAreMissedIntervalsWithNoRequestPathImpact(t *testing.T) {
 				return &controlpb.ExchangeResponse{InstanceCount: 99}, nil
 			case 3:
 				return nil, status.Error(codes.Unauthenticated, "unauthenticated")
+			case 4:
+				return nil, status.Error(codes.Unavailable, "controller unavailable")
 			default:
 				return &controlpb.ExchangeResponse{InstanceCount: 1}, nil
 			}
 		})
 		sys := newTestSystemWithOptions(t, globalRuleConfig, gateway.Options{ControlPlane: client})
-		for i := 0; i < 3; i++ {
+		for i := 0; i < 4; i++ {
 			sys.gateway.SyncOnce(context.Background())
 			if got := sys.gateway.InstanceCount(); got != 2 {
 				t.Fatalf("after failed exchange %d, instance count = %d, want hint 2", i+1, got)
 			}
+		}
+		if got := sys.gateway.Stats().FailOpenTotal; got != 0 {
+			t.Fatalf("fail-open total after failed exchanges = %d, want 0", got)
 		}
 		// Request path does not call the controller and still enforces.
 		before := calls
@@ -348,6 +356,297 @@ func TestSyncFailuresAreMissedIntervalsWithNoRequestPathImpact(t *testing.T) {
 		close(release)
 		<-done
 	})
+}
+
+func TestControllerOutageKeepsDirectivesUntilTTLThenFallsBackToDefaultShares(t *testing.T) {
+	const config = `
+sync_interval: 1s
+instance_id: gateway-a
+instance_count_hint: 2
+cluster_secret: test-cluster-secret
+controller:
+  timeout: 250ms
+rules:
+  - id: a-rule
+    identity: ip
+    capacity: 10
+    refill_rate: 1
+    scope: global
+    mode: enforce
+    endpoints:
+      - exact: /a
+  - id: b-rule
+    identity: ip
+    capacity: 10
+    refill_rate: 1
+    scope: global
+    mode: enforce
+    endpoints:
+      - exact: /b
+`
+	keyToken := keytoken.Derive([]byte("test-cluster-secret"), "ip:203.0.113.7")
+	directives := []*controlpb.Directive{
+		{RuleId: "a-rule", KeyToken: keyToken, Share: 1, TtlMillis: 3000},
+		{RuleId: "b-rule", KeyToken: keyToken, Share: 1, TtlMillis: 3000},
+	}
+	outage := false
+	client := controlFunc(func(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error) {
+		if outage {
+			return nil, errors.New("controller unreachable")
+		}
+		return &controlpb.ExchangeResponse{InstanceCount: 2, Directives: directives}, nil
+	})
+	sys := newTestSystemWithOptions(t, config, gateway.Options{ControlPlane: client})
+	ctx := context.Background()
+
+	// Apply directives with full share before draining each rule's bucket.
+	sys.gateway.SyncOnce(ctx)
+	if got := sys.gateway.Stats().ActiveDirectives; got != 2 {
+		t.Fatalf("active directives after successful exchange = %d, want 2", got)
+	}
+	for _, endpoint := range []string{"/a", "/b"} {
+		for i := 0; i < 10; i++ {
+			if rec := sys.requestFrom("203.0.113.7", endpoint); rec.Code != http.StatusOK {
+				t.Fatalf("drain %s request %d status = %d, want 200", endpoint, i+1, rec.Code)
+			}
+		}
+		rec := sys.requestFrom("203.0.113.7", endpoint)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("post-drain %s status = %d, want 429", endpoint, rec.Code)
+		}
+		// Share 1.0 of refill_rate 1: empty bucket resets in 10s.
+		if got := rec.Header().Get("RateLimit-Reset"); got != "10" {
+			t.Fatalf("%s RateLimit-Reset with directive = %q, want 10", endpoint, got)
+		}
+		if got := rec.Header().Get("Retry-After"); got != "1" {
+			t.Fatalf("%s Retry-After with directive = %q, want 1", endpoint, got)
+		}
+	}
+
+	// Controller becomes unreachable. During the directive TTL the last
+	// directives still apply: full rate refills one token per second.
+	outage = true
+	sys.advance(time.Second)
+	sys.gateway.SyncOnce(ctx)
+	if got := sys.gateway.Stats().ActiveDirectives; got != 2 {
+		t.Fatalf("active directives during TTL = %d, want 2", got)
+	}
+	for _, endpoint := range []string{"/a", "/b"} {
+		rec := sys.requestFrom("203.0.113.7", endpoint)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s during TTL status = %d, want 200", endpoint, rec.Code)
+		}
+		if got := rec.Header().Get("RateLimit-Reset"); got != "10" {
+			t.Fatalf("%s RateLimit-Reset during TTL = %q, want 10", endpoint, got)
+		}
+		rec = sys.requestFrom("203.0.113.7", endpoint)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s second during TTL status = %d, want 429", endpoint, rec.Code)
+		}
+		if got := rec.Header().Get("RateLimit-Reset"); got != "10" {
+			t.Fatalf("%s rejected RateLimit-Reset during TTL = %q, want 10", endpoint, got)
+		}
+	}
+
+	// The TTL expires at t=3s while the outage continues. Every global rule
+	// reverts to the default share 1/N = 0.5: empty buckets reset in 20s and
+	// retry after 2s. Tokens accumulated before expiry are kept.
+	sys.advance(2 * time.Second)
+	sys.gateway.SyncOnce(ctx)
+	if got := sys.gateway.Stats().ActiveDirectives; got != 0 {
+		t.Fatalf("active directives after TTL = %d, want 0", got)
+	}
+	for _, endpoint := range []string{"/a", "/b"} {
+		rec := sys.requestFrom("203.0.113.7", endpoint)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s after TTL status = %d, want 200", endpoint, rec.Code)
+		}
+		if got := rec.Header().Get("RateLimit-Remaining"); got != "1" {
+			t.Fatalf("%s RateLimit-Remaining after TTL = %q, want 1", endpoint, got)
+		}
+		if got := rec.Header().Get("RateLimit-Reset"); got != "18" {
+			t.Fatalf("%s RateLimit-Reset after TTL = %q, want 18", endpoint, got)
+		}
+		rec = sys.requestFrom("203.0.113.7", endpoint)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s second after TTL status = %d, want 200", endpoint, rec.Code)
+		}
+		if got := rec.Header().Get("RateLimit-Reset"); got != "20" {
+			t.Fatalf("%s empty RateLimit-Reset after TTL = %q, want 20", endpoint, got)
+		}
+		rec = sys.requestFrom("203.0.113.7", endpoint)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s rejected after TTL status = %d, want 429", endpoint, rec.Code)
+		}
+		if got := rec.Header().Get("Retry-After"); got != "2" {
+			t.Fatalf("%s Retry-After after TTL = %q, want 2", endpoint, got)
+		}
+		if got := rec.Header().Get("RateLimit-Reset"); got != "20" {
+			t.Fatalf("%s rejected RateLimit-Reset after TTL = %q, want 20", endpoint, got)
+		}
+	}
+
+	// Outage never fails open or errors on the request path: global rules
+	// stay enforced on default shares.
+	if got := sys.gateway.Stats().FailOpenTotal; got != 0 {
+		t.Fatalf("fail-open total during outage = %d, want 0", got)
+	}
+	if metrics := sys.gateway.Metrics(); !strings.Contains(metrics, `ratelimit_failopen_total{reason="limiter_error"} 0`) {
+		t.Fatalf("metrics during outage = %q, want zero fail-open events", metrics)
+	}
+}
+
+func TestScaleEventsUpdateNAndDefaultSharesWithinThreeIntervals(t *testing.T) {
+	clk := newFakeClock(time.Unix(1_700_000_000, 0).UTC())
+	controllerCfg := controller.Config{
+		Mode:         controller.ModeApply,
+		SyncInterval: time.Second,
+		Token:        "shared-secret",
+	}
+	client := startBufferedController(t, controllerCfg, clk, nil)
+	scaleConfig := `
+sync_interval: 1s
+instance_id: gateway-a
+instance_count_hint: 1
+cluster_secret: test-cluster-secret
+controller:
+  token: shared-secret
+rules:
+  - id: sustained
+    identity: ip
+    capacity: 10
+    refill_rate: 1
+    scope: global
+    mode: enforce
+`
+	sys := newTestSystemWithSourceWithClock(t, clk, &memorySource{contents: []byte(scaleConfig)}, gateway.Options{ControlPlane: client})
+	ctx := context.Background()
+
+	rejectedReset := func(ip string) string {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			if rec := sys.requestFrom(ip, "/"); rec.Code != http.StatusOK {
+				t.Fatalf("%s drain request %d status = %d, want 200", ip, i+1, rec.Code)
+			}
+		}
+		rec := sys.requestFrom(ip, "/")
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s post-drain status = %d, want 429", ip, rec.Code)
+		}
+		return rec.Header().Get("RateLimit-Reset")
+	}
+
+	// Hint N=1: default share 1 gives a 10s reset on an empty bucket.
+	if got := rejectedReset("203.0.113.1"); got != "10" {
+		t.Fatalf("reset at hint N=1 = %q, want 10", got)
+	}
+
+	// Scale out: a new instance heartbeats and N updates on the next
+	// exchange. Default shares become 1/2, doubling an empty bucket's reset.
+	if _, err := client.Exchange(ctx, &controlpb.ExchangeRequest{
+		InstanceId: "gateway-b",
+		Report:     &controlpb.Report{},
+	}); err != nil {
+		t.Fatalf("gateway-b heartbeat returned error: %v", err)
+	}
+	sys.gateway.SyncOnce(ctx)
+	if got := sys.gateway.InstanceCount(); got != 2 {
+		t.Fatalf("N after scale out = %d, want 2", got)
+	}
+	if got := rejectedReset("203.0.113.2"); got != "20" {
+		t.Fatalf("reset at N=2 = %q, want 20", got)
+	}
+
+	// Scale in: gateway-b stops reporting. Within about 3 sync intervals it
+	// expires and N and the default share return to 1.
+	for i := 0; i < 4; i++ {
+		sys.advance(time.Second)
+		sys.gateway.SyncOnce(ctx)
+	}
+	if got := sys.gateway.InstanceCount(); got != 1 {
+		t.Fatalf("N after scale in = %d, want 1", got)
+	}
+	if got := rejectedReset("203.0.113.3"); got != "10" {
+		t.Fatalf("reset after scale in = %q, want 10", got)
+	}
+}
+
+func TestStaleDirectiveStateIsExposedThroughMetrics(t *testing.T) {
+	failing := false
+	client := controlFunc(func(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error) {
+		if failing {
+			return nil, errors.New("controller unreachable")
+		}
+		return &controlpb.ExchangeResponse{InstanceCount: 2}, nil
+	})
+	sys := newTestSystemWithOptions(t, globalRuleConfig, gateway.Options{ControlPlane: client})
+	ctx := context.Background()
+	sys.gateway.SyncOnce(ctx)
+	if sys.gateway.Stats().DirectivesStale {
+		t.Fatalf("fresh exchange marked directives stale")
+	}
+	if metrics := sys.gateway.Metrics(); !strings.Contains(metrics, "ratelimit_directives_stale 0") {
+		t.Fatalf("metrics before stale threshold = %q, want ratelimit_directives_stale 0", metrics)
+	}
+
+	// The alert threshold is 10 sync intervals. At exactly the boundary the
+	// instance is not stale yet; one more interval past it is stale.
+	failing = true
+	sys.advance(10 * time.Second)
+	sys.gateway.SyncOnce(ctx)
+	if sys.gateway.Stats().DirectivesStale {
+		t.Fatalf("directives marked stale at exactly 10 sync intervals")
+	}
+	sys.advance(time.Second)
+	sys.gateway.SyncOnce(ctx)
+	if !sys.gateway.Stats().DirectivesStale {
+		t.Fatalf("directives not marked stale past 10 sync intervals")
+	}
+	if metrics := sys.gateway.Metrics(); !strings.Contains(metrics, "ratelimit_directives_stale 1") {
+		t.Fatalf("metrics after stale threshold = %q, want ratelimit_directives_stale 1", metrics)
+	}
+
+	// A successful exchange clears staleness even though directives expired.
+	failing = false
+	sys.gateway.SyncOnce(ctx)
+	if sys.gateway.Stats().DirectivesStale {
+		t.Fatalf("successful exchange did not clear stale state")
+	}
+}
+
+func TestStaleDirectiveMetricRequiresAnActiveGlobalRule(t *testing.T) {
+	// Without a configured controller there is no control plane to be stale
+	// against, even after a long time.
+	sys := newTestSystemWithOptions(t, globalRuleConfig, gateway.Options{})
+	sys.advance(11 * time.Second)
+	sys.gateway.SyncOnce(context.Background())
+	if sys.gateway.Stats().DirectivesStale {
+		t.Fatalf("no controller configured but directives marked stale")
+	}
+
+	// With a controller but no active global rule there is nothing to alert on.
+	client := controlFunc(func(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error) {
+		return nil, errors.New("controller unreachable")
+	})
+	localOnly := `
+sync_interval: 1s
+instance_id: gateway-a
+controller:
+  token: shared-secret
+rules:
+  - id: burst
+    identity: ip
+    capacity: 10
+    refill_rate: 1
+    scope: local
+    mode: enforce
+`
+	sys = newTestSystemWithOptions(t, localOnly, gateway.Options{ControlPlane: client})
+	sys.advance(11 * time.Second)
+	sys.gateway.SyncOnce(context.Background())
+	if sys.gateway.Stats().DirectivesStale {
+		t.Fatalf("no active global rule but directives marked stale")
+	}
 }
 
 func newTestSystemWithSourceWithClock(t *testing.T, clk *fakeClock, src *memorySource, opts gateway.Options) *testSystem {

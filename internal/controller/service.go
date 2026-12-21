@@ -75,6 +75,21 @@ func New(cfg Config, opts Options) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	service := &Service{
+		clock:    clk,
+		logger:   logger,
+		lastSeen: make(map[string]time.Time),
+		keys:     make(map[reportKey]*keyDemand),
+	}
+	service.applyConfigLocked(cfg)
+	return service
+}
+
+// applyConfigLocked applies the reloadable parts of cfg. A zero value means the
+// default for numeric fields; an empty mode means off, matching ParseConfig. An
+// unrecognised mode is ignored so a direct call cannot disable a running
+// controller by accident.
+func (s *Service) applyConfigLocked(cfg Config) {
 	interval := cfg.SyncInterval
 	if interval <= 0 {
 		interval = DefaultSyncInterval
@@ -95,18 +110,32 @@ func New(cfg Config, opts Options) *Service {
 	if ewmaIntervals <= 0 {
 		ewmaIntervals = DefaultEWMAIntervals
 	}
-	return &Service{
-		clock:          clk,
-		logger:         logger,
-		mode:           cfg.Mode,
-		syncInterval:   interval,
-		livenessWindow: LivenessIntervals * interval,
-		kDirective:     kDirective,
-		shareFloor:     shareFloor,
-		directiveTTL:   time.Duration(ttlIntervals) * interval,
-		ewmaTau:        float64(ewmaIntervals) * interval.Seconds(),
-		lastSeen:       make(map[string]time.Time),
-		keys:           make(map[reportKey]*keyDemand),
+
+	switch cfg.Mode {
+	case ModeOff, ModeObserve, ModeApply:
+		s.mode = cfg.Mode
+	case "":
+		s.mode = ModeOff
+	}
+	s.syncInterval = interval
+	s.livenessWindow = LivenessIntervals * interval
+	s.kDirective = kDirective
+	s.shareFloor = shareFloor
+	s.directiveTTL = time.Duration(ttlIntervals) * interval
+	s.ewmaTau = float64(ewmaIntervals) * interval.Seconds()
+}
+
+// Reload applies the reloadable fields of cfg: mode and the share-computation
+// tunables. The listen address and bearer token are fixed at startup. Existing
+// soft state is kept, so switching back to apply resumes from the last reports.
+func (s *Service) Reload(cfg Config) {
+	s.mu.Lock()
+	previous := s.mode
+	s.applyConfigLocked(cfg)
+	current := s.mode
+	s.mu.Unlock()
+	if previous != current {
+		s.logger.Info("controller mode changed", "from", string(previous), "to", string(current))
 	}
 }
 

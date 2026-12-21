@@ -28,6 +28,9 @@ const (
 const (
 	// DefaultListen is the controller's default gRPC listen address.
 	DefaultListen = ":9091"
+	// ConfigPollInterval is how often the controller re-reads its local YAML
+	// config to pick up mode changes.
+	ConfigPollInterval = 2 * time.Second
 	// DefaultSyncInterval is the fixed report/directive interval.
 	DefaultSyncInterval = time.Second
 	// LivenessIntervals is how many sync intervals an instance stays live
@@ -177,4 +180,28 @@ func LoadConfig(path string, logger *slog.Logger) Config {
 		return fallback
 	}
 	return cfg
+}
+
+// ReloadFromFile re-reads and validates the controller config, then applies its
+// reloadable fields to svc. A read or parse failure keeps the current config
+// and reports false. The listen address and bearer token are fixed at startup
+// and are not reloaded.
+func ReloadFromFile(path string, svc *Service, logger *slog.Logger) bool {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		logger.Error("controller config reload failed; keeping current config",
+			"reason", "config_unavailable", "path", path, "error", err)
+		return false
+	}
+	cfg, err := ParseConfig(data)
+	if err != nil {
+		logger.Error("controller config reload failed; keeping current config",
+			"reason", "invalid_config", "path", path, "error", err)
+		return false
+	}
+	svc.Reload(cfg)
+	return true
 }

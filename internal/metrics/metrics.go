@@ -28,6 +28,7 @@ type GlobalStats struct {
 	HotKeys              int
 	ActiveDirectives     int
 	GlobalSyncAgeSeconds float64
+	DirectivesStale      bool
 }
 
 // Registry collects gateway metrics safely across concurrent requests.
@@ -198,6 +199,14 @@ func (r *Registry) WritePrometheus(buf *bytes.Buffer, activeBuckets int, evictio
 	buf.WriteString("# HELP ratelimit_global_sync_age_seconds Time since the last successful report/directive exchange.\n")
 	buf.WriteString("# TYPE ratelimit_global_sync_age_seconds gauge\n")
 	fmt.Fprintf(buf, "ratelimit_global_sync_age_seconds %s\n", formatFloat(global.GlobalSyncAgeSeconds))
+
+	buf.WriteString("# HELP ratelimit_directives_stale Whether directives have been stale longer than the alert threshold.\n")
+	buf.WriteString("# TYPE ratelimit_directives_stale gauge\n")
+	stale := 0
+	if global.DirectivesStale {
+		stale = 1
+	}
+	fmt.Fprintf(buf, "ratelimit_directives_stale %d\n", stale)
 }
 
 func sortedKeys(m map[string]uint64) []string {

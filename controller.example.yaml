@@ -1,5 +1,7 @@
 # Controller local config. Missing or invalid config leaves the controller in
 # "off" mode with an error log and rejects unauthenticated exchange calls.
+# Polled every 2 seconds: mode changes apply on reload (an invalid reload keeps
+# the last good config); listen and token are fixed at startup.
 #
 # mode: off skips share computation; observe computes and logs shares without
 # serving directives; apply serves directives. Every mode returns the live
