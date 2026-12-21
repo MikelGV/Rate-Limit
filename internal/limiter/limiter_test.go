@@ -402,6 +402,40 @@ func TestConcurrentChecksAndBucketCapChanges(t *testing.T) {
 	}
 }
 
+func TestOffRuleCreatesNoBucketsAndMakesNoDecision(t *testing.T) {
+	clk := newFakeClock()
+	l := New(clk)
+	off := Rule{ID: "off", IdentityType: IdentityIP, Capacity: 1, RefillRate: 1, Scope: ScopeLocal, Mode: RuleModeOff}
+	if _, err := l.Check([]Check{{Rule: off, IdentityKey: "ip:203.0.113.7"}}, DefaultBucketCap); err != nil {
+		t.Fatalf("Check off rule returned error: %v", err)
+	}
+	if _, err := l.Peek([]Check{{Rule: off, IdentityKey: "ip:203.0.113.7"}}, DefaultBucketCap); err != nil {
+		t.Fatalf("Peek off rule returned error: %v", err)
+	}
+	if stats := l.Stats(); stats.ActiveBuckets != 0 {
+		t.Fatalf("off rule created %d buckets, want 0", stats.ActiveBuckets)
+	}
+}
+
+func TestPruneRulesDropsBucketsForInactiveRules(t *testing.T) {
+	clk := newFakeClock()
+	l := New(clk)
+	keep := Rule{ID: "keep", IdentityType: IdentityIP, Capacity: 1, RefillRate: 1, Scope: ScopeLocal}
+	drop := Rule{ID: "drop", IdentityType: IdentityIP, Capacity: 1, RefillRate: 1, Scope: ScopeLocal}
+	mustCheck(t, l, []Check{
+		{Rule: keep, IdentityKey: "ip:203.0.113.1"},
+		{Rule: drop, IdentityKey: "ip:203.0.113.2"},
+	})
+	l.PruneRules(map[string]struct{}{"keep": {}})
+	if stats := l.Stats(); stats.ActiveBuckets != 1 || stats.Evictions != 0 {
+		t.Fatalf("stats after prune = %+v, want active=1 evictions=0", stats)
+	}
+	// The kept bucket still holds its consumed state.
+	if decision := mustCheck(t, l, []Check{{Rule: keep, IdentityKey: "ip:203.0.113.1"}}); decision.Allowed {
+		t.Fatalf("kept bucket was not preserved by PruneRules")
+	}
+}
+
 func TestHeaderRoundingFloorsRemainingAndCeilsResetAndRetry(t *testing.T) {
 	clk := newFakeClock()
 	l := New(clk)

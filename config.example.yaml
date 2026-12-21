@@ -25,6 +25,7 @@ rules:
     capacity: 10
     refill_rate: 10 # tokens per second
     scope: local
+    mode: enforce # off, shadow, or enforce (default: enforce)
     endpoints:
       - exact: /login
 
@@ -33,6 +34,7 @@ rules:
     capacity: 20
     refill_rate: 2
     scope: local
+    mode: shadow
     endpoints:
       - prefix: /api
 
@@ -41,5 +43,6 @@ rules:
     capacity: 50
     refill_rate: 5
     scope: local
+    mode: enforce
     endpoints:
       - prefix: /api

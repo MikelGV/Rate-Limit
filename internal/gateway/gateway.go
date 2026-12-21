@@ -208,12 +208,32 @@ func (g *Gateway) pollConfig(startup bool) {
 			err)
 		return
 	}
-	if !bytes.Equal(g.configBytes, data) {
+	changed := !bytes.Equal(g.configBytes, data)
+	if changed {
 		g.configBytes = append([]byte(nil), data...)
 		version := g.configVersion.Add(1)
 		g.metrics.SetConfigVersion(version)
 	}
 	g.snapshot.Store(snapshot)
+	if changed {
+		g.pruneInactiveRuleBuckets(snapshot)
+	}
+}
+
+func (g *Gateway) pruneInactiveRuleBuckets(snapshot *config.Snapshot) {
+	pruner, ok := g.limiter.(interface {
+		PruneRules(keep map[string]struct{})
+	})
+	if !ok {
+		return
+	}
+	keep := make(map[string]struct{}, len(snapshot.Rules))
+	for _, rule := range snapshot.Rules {
+		if rule.EffectiveMode() != limiter.RuleModeOff {
+			keep[rule.ID] = struct{}{}
+		}
+	}
+	pruner.PruneRules(keep)
 }
 
 func (g *Gateway) logConfigFailure(startup bool, reason, startupMsg, reloadMsg string, err any) {
@@ -249,6 +269,9 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 
 		applicable := make([]limiter.Rule, 0, len(snapshot.Rules))
 		for _, rule := range snapshot.Rules {
+			if rule.EffectiveMode() == limiter.RuleModeOff {
+				continue
+			}
 			if !rule.MatchesPath(normalizedPath) {
 				continue
 			}
@@ -271,7 +294,9 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 		preAuth := make([]limiter.Check, 0, len(applicable))
 		if hasAddr && !allowlisted {
 			for _, rule := range applicable {
-				if rule.IdentityType == limiter.IdentityIP {
+				// Shadow rules never reject, so their simulation happens in the
+				// post-auth authoritative check only.
+				if rule.IdentityType == limiter.IdentityIP && rule.EffectiveMode() == limiter.RuleModeEnforce {
 					preAuth = append(preAuth, limiter.Check{Rule: rule, IdentityKey: ipKey})
 				}
 			}
@@ -300,47 +325,82 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 			return
 		}
 
-		checks := make([]limiter.Check, 0, len(applicable))
+		enforced := make([]limiter.Check, 0, len(applicable))
+		shadow := make([]limiter.Check, 0, len(applicable))
 		for _, rule := range applicable {
+			var identityKey string
 			switch rule.IdentityType {
 			case limiter.IdentityIP:
 				if !hasAddr || allowlisted {
 					continue
 				}
-				checks = append(checks, limiter.Check{Rule: rule, IdentityKey: ipKey})
+				identityKey = ipKey
 			case limiter.IdentityUser:
 				if credentials.User == "" {
 					continue
 				}
-				checks = append(checks, limiter.Check{Rule: rule, IdentityKey: userIdentityKey(credentials.User)})
+				identityKey = userIdentityKey(credentials.User)
 			case limiter.IdentityAPIKey:
 				if credentials.APIKey == "" {
 					continue
 				}
-				checks = append(checks, limiter.Check{Rule: rule, IdentityKey: apiKeyIdentityKey(credentials.APIKey)})
+				identityKey = apiKeyIdentityKey(credentials.APIKey)
+			}
+			check := limiter.Check{Rule: rule, IdentityKey: identityKey}
+			if rule.EffectiveMode() == limiter.RuleModeShadow {
+				shadow = append(shadow, check)
+			} else {
+				enforced = append(enforced, check)
 			}
 		}
-		if len(checks) == 0 || limiterFailed {
+		if (len(enforced) == 0 && len(shadow) == 0) || limiterFailed {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		start := g.clock.Now()
-		decision, err := g.limiter.Check(checks, snapshot.BucketCap)
-		g.observeCheckDuration(start)
-		if err != nil {
-			g.failOpen(FailOpenReasonLimiterError, err)
-			next.ServeHTTP(w, r)
-			return
+		var decision limiter.Decision
+		hasEnforcedDecision := false
+		if len(enforced) > 0 {
+			start := g.clock.Now()
+			var err error
+			decision, err = g.limiter.Check(enforced, snapshot.BucketCap)
+			g.observeCheckDuration(start)
+			if err != nil {
+				g.failOpen(FailOpenReasonLimiterError, err)
+				next.ServeHTTP(w, r)
+				return
+			}
+			if !decision.Allowed {
+				g.recordDecisions(enforced, decisionOutcomeRejected)
+				g.logRejection(snapshot, decision, enforced, normalizedPath)
+				writeRateLimited(w, decision)
+				return
+			}
+			g.recordDecisions(enforced, decisionOutcomeAllowed)
+			hasEnforcedDecision = true
 		}
-		if !decision.Allowed {
-			g.recordDecisions(checks, decisionOutcomeRejected)
-			g.logRejection(snapshot, decision, checks, normalizedPath)
-			writeRateLimited(w, decision)
-			return
+
+		if len(shadow) > 0 {
+			start := g.clock.Now()
+			shadowDecision, err := g.limiter.Check(shadow, snapshot.BucketCap)
+			g.observeCheckDuration(start)
+			if err != nil {
+				g.failOpen(FailOpenReasonLimiterError, err)
+				next.ServeHTTP(w, r)
+				return
+			}
+			// Check already consumed tokens for a would-be-allowed shadow
+			// simulation and left buckets untouched for a would-be-rejection.
+			// Either way the request passes; shadow rules never affect headers.
+			if !shadowDecision.Allowed {
+				g.recordWouldRejects(shadow)
+				g.logWouldReject(snapshot, shadowDecision, shadow, normalizedPath)
+			}
 		}
-		g.recordDecisions(checks, decisionOutcomeAllowed)
-		writeRateLimitHeaders(w.Header(), decision)
+
+		if hasEnforcedDecision {
+			writeRateLimitHeaders(w.Header(), decision)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -360,7 +420,27 @@ func (g *Gateway) recordDecisions(checks []limiter.Check, outcome string) {
 	}
 }
 
+func (g *Gateway) recordWouldRejects(checks []limiter.Check) {
+	recorded := make(map[string]struct{}, len(checks))
+	for _, check := range checks {
+		if _, seen := recorded[check.Rule.ID]; seen {
+			continue
+		}
+		recorded[check.Rule.ID] = struct{}{}
+		g.metrics.IncWouldReject(check.Rule.ID)
+	}
+}
+
 func (g *Gateway) logRejection(snapshot *config.Snapshot, decision limiter.Decision, checks []limiter.Check, endpoint string) {
+	g.logDecision(snapshot, "rate limit rejection", decision, checks, endpoint, nil)
+}
+
+func (g *Gateway) logWouldReject(snapshot *config.Snapshot, decision limiter.Decision, checks []limiter.Check, endpoint string) {
+	g.logDecision(snapshot, "rate limit would reject", decision, checks, endpoint,
+		[]any{"mode", string(limiter.RuleModeShadow)})
+}
+
+func (g *Gateway) logDecision(snapshot *config.Snapshot, msg string, decision limiter.Decision, checks []limiter.Check, endpoint string, extra []any) {
 	rate := snapshot.RejectionLogSampleRate
 	if rate <= 0 {
 		return
@@ -373,12 +453,14 @@ func (g *Gateway) logRejection(snapshot *config.Snapshot, decision limiter.Decis
 	}
 	check := selectedRejectionCheck(decision, checks)
 	token := keytoken.Derive(g.clusterSecretFor(snapshot), check.IdentityKey)
-	g.logger.Warn("rate limit rejection",
+	args := []any{
 		"rule_id", check.Rule.ID,
 		"identity_type", string(check.Rule.IdentityType),
 		"endpoint", endpoint,
 		"key_token", keytoken.Truncate(token),
-	)
+	}
+	args = append(args, extra...)
+	g.logger.Warn(msg, args...)
 }
 
 func selectedRejectionCheck(decision limiter.Decision, checks []limiter.Check) limiter.Check {

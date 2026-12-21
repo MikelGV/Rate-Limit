@@ -130,6 +130,56 @@ rules: []
 	}
 }
 
+func TestParseRuleModesAndDefault(t *testing.T) {
+	snapshot, err := Parse([]byte(`
+rules:
+  - id: off-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    mode: off
+  - id: shadow-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    mode: shadow
+  - id: enforce-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    mode: enforce
+  - id: default-rule
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+`))
+	if err != nil {
+		t.Fatalf("Parse returned error: %v", err)
+	}
+	want := []limiter.RuleMode{
+		limiter.RuleModeOff,
+		limiter.RuleModeShadow,
+		limiter.RuleModeEnforce,
+		limiter.RuleModeEnforce,
+	}
+	for i, mode := range want {
+		if got := snapshot.Rules[i].Mode; got != mode {
+			t.Errorf("rules[%d].Mode = %q, want %q", i, got, mode)
+		}
+	}
+
+	if _, err := Parse([]byte(`
+rules:
+  - id: bad-mode
+    identity: ip
+    capacity: 1
+    refill_rate: 1
+    mode: log
+`)); err == nil {
+		t.Fatal("Parse accepted unknown rule mode")
+	}
+}
+
 func TestParseRejectsOutOfRangeRejectionLogSampleRate(t *testing.T) {
 	for _, value := range []string{"-0.1", "1.1", ".nan", ".inf"} {
 		_, err := Parse([]byte("rejection_log_sample_rate: " + value + "\nrules: []\n"))

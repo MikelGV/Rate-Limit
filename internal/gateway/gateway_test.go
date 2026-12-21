@@ -1645,3 +1645,306 @@ rules:
 		t.Errorf("rate 0 emitted %d rejection logs, want 0", got)
 	}
 }
+
+const shadowRuleConfig = `
+rules:
+  - id: login-burst
+    identity: ip
+    capacity: 2
+    refill_rate: 0.001
+    scope: local
+    mode: shadow
+    endpoints:
+      - exact: /login
+`
+
+func TestShadowRuleNeverRejectsOrContributesHeadersAndCountsWouldRejects(t *testing.T) {
+	const rawIP = "203.0.113.7"
+	var logs bytes.Buffer
+	sys := newTestSystemWithOptions(t, shadowRuleConfig, gateway.Options{
+		Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+	})
+
+	for i := 1; i <= 4; i++ {
+		rec := sys.requestFrom(rawIP, "/login")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("shadow request %d status = %d, want 200; body=%s", i, rec.Code, rec.Body.String())
+		}
+		if rec.Body.String() != "upstream" {
+			t.Fatalf("shadow request %d body = %q, want upstream", i, rec.Body.String())
+		}
+		for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset", "Retry-After"} {
+			if got := rec.Header().Get(header); got != "" {
+				t.Errorf("shadow request %d %s = %q, want empty", i, header, got)
+			}
+		}
+	}
+	if got := sys.upstream; got != 4 {
+		t.Fatalf("upstream requests = %d, want 4", got)
+	}
+	if got := sys.gateway.Stats().ActiveBuckets; got != 1 {
+		t.Fatalf("active buckets = %d, want 1 shadow simulation bucket", got)
+	}
+
+	metrics := sys.gateway.Metrics()
+	if !strings.Contains(metrics, `ratelimit_would_reject_total{rule="login-burst"} 2`) {
+		t.Errorf("would-reject metric missing or wrong:\n%s", metrics)
+	}
+	if strings.Contains(metrics, "ratelimit_decisions_total{") {
+		t.Errorf("shadow rule contributed enforcement decisions:\n%s", metrics)
+	}
+
+	var wouldRejectEntries []rejectionLogEntry
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("log line is not JSON: %v: %s", err, line)
+		}
+		if record["msg"] != "rate limit would reject" {
+			continue
+		}
+		entry := rejectionLogEntry{msg: "rate limit would reject"}
+		entry.ruleID, _ = record["rule_id"].(string)
+		entry.identityType, _ = record["identity_type"].(string)
+		entry.endpoint, _ = record["endpoint"].(string)
+		entry.keyToken, _ = record["key_token"].(string)
+		wouldRejectEntries = append(wouldRejectEntries, entry)
+		if record["mode"] != "shadow" {
+			t.Errorf("would-reject log mode = %v, want shadow", record["mode"])
+		}
+	}
+	if len(wouldRejectEntries) != 2 {
+		t.Fatalf("would-reject logs = %d, want 2; logs=%s", len(wouldRejectEntries), logs.String())
+	}
+	for _, entry := range wouldRejectEntries {
+		if entry.ruleID != "login-burst" || entry.identityType != "ip" || entry.endpoint != "/login" || entry.keyToken == "" {
+			t.Errorf("would-reject log fields incomplete: %+v", entry)
+		}
+	}
+	if strings.Contains(logs.String(), rawIP) {
+		t.Errorf("shadow logs leaked raw IP:\n%s", logs.String())
+	}
+}
+
+func TestShadowSimulationConsumesOnlyWouldBeAllowedAndCarriesIntoEnforce(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: login-burst
+    identity: ip
+    capacity: 5
+    refill_rate: 0.5
+    scope: local
+    mode: shadow
+`)
+
+	// Drain the shadow bucket: five would-be-allowed requests consume tokens.
+	for i := 0; i < 5; i++ {
+		if rec := sys.requestFrom("203.0.113.7", "/login"); rec.Code != http.StatusOK {
+			t.Fatalf("shadow request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	// 1s later only 0.5 tokens exist: the would-be-rejected request must not
+	// consume a token.
+	sys.advance(time.Second)
+	if rec := sys.requestFrom("203.0.113.7", "/login"); rec.Code != http.StatusOK {
+		t.Fatalf("would-reject shadow request status = %d, want 200", rec.Code)
+	}
+	if !strings.Contains(sys.gateway.Metrics(), `ratelimit_would_reject_total{rule="login-burst"} 1`) {
+		t.Fatalf("would-reject metric missing:\n%s", sys.gateway.Metrics())
+	}
+
+	// Another 1s gives 1.0 token; reloading to enforce also advances the poll
+	// clock by 2s, adding 1.0 token, for 2.0 total when enforced.
+	sys.advance(time.Second)
+	sys.reload(`
+rules:
+  - id: login-burst
+    identity: ip
+    capacity: 5
+    refill_rate: 0.5
+    scope: local
+    mode: enforce
+`)
+
+	rec := sys.requestFrom("203.0.113.7", "/login")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("first enforced request status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("RateLimit-Remaining"); got != "1" {
+		t.Errorf("RateLimit-Remaining = %q, want 1; shadow bucket state was not carried over or a would-reject consumed", got)
+	}
+}
+
+func TestShadowToEnforceReloadCarriesDrainedBucketWithoutResetBurst(t *testing.T) {
+	sys := newTestSystem(t, shadowRuleConfig)
+	for i := 0; i < 2; i++ {
+		if rec := sys.requestFrom("203.0.113.7", "/login"); rec.Code != http.StatusOK {
+			t.Fatalf("shadow request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	// Over-capacity shadow request is a would-reject and consumes nothing.
+	if rec := sys.requestFrom("203.0.113.7", "/login"); rec.Code != http.StatusOK {
+		t.Fatalf("shadow over-capacity request status = %d, want 200", rec.Code)
+	}
+
+	sys.reload(`
+rules:
+  - id: login-burst
+    identity: ip
+    capacity: 2
+    refill_rate: 0.001
+    scope: local
+    mode: enforce
+    endpoints:
+      - exact: /login
+`)
+
+	// The bucket was drained during shadow and only accrued ~0.002 tokens over
+	// the reload window, so enforcement must reject immediately instead of
+	// starting from a full bucket.
+	rec := sys.requestFrom("203.0.113.7", "/login")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("first enforced request after shadow status = %d, want 429 (no reset burst); headers=%v", rec.Code, rec.Header())
+	}
+	if got := rec.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Errorf("enforced RateLimit-Limit = %q, want 2", got)
+	}
+}
+
+func TestOffRuleCreatesNoBucketsAndMakesNoDecisions(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: disabled
+    identity: ip
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    mode: off
+`)
+
+	for i := 0; i < 3; i++ {
+		rec := sys.requestFrom("203.0.113.7", "/login")
+		if rec.Code != http.StatusOK || rec.Body.String() != "upstream" {
+			t.Fatalf("off request %d status=%d body=%q, want 200 upstream", i+1, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("RateLimit-Limit"); got != "" {
+			t.Errorf("off request RateLimit-Limit = %q, want empty", got)
+		}
+	}
+	if got := sys.gateway.Stats().ActiveBuckets; got != 0 {
+		t.Fatalf("off rule active buckets = %d, want 0", got)
+	}
+	metrics := sys.gateway.Metrics()
+	if strings.Contains(metrics, "ratelimit_decisions_total{") || strings.Contains(metrics, "ratelimit_would_reject_total{") {
+		t.Errorf("off rule recorded decisions or would-rejects:\n%s", metrics)
+	}
+
+	// Switching an active rule to off drops its buckets as well.
+	enforced := newTestSystem(t, strings.Replace(`
+rules:
+  - id: disabled
+    identity: ip
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    mode: off
+`, "mode: off", "mode: enforce", 1))
+	if rec := enforced.requestFrom("203.0.113.8", "/login"); rec.Code != http.StatusOK {
+		t.Fatalf("enforced request status = %d, want 200", rec.Code)
+	}
+	if got := enforced.gateway.Stats().ActiveBuckets; got != 1 {
+		t.Fatalf("active buckets before off reload = %d, want 1", got)
+	}
+	enforced.reload(`
+rules:
+  - id: disabled
+    identity: ip
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    mode: off
+`)
+	if got := enforced.gateway.Stats().ActiveBuckets; got != 0 {
+		t.Fatalf("active buckets after switching rule off = %d, want 0", got)
+	}
+}
+
+func TestMixedRuleModesThroughAssembledGateway(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: enforced-ip
+    identity: ip
+    capacity: 2
+    refill_rate: 0.001
+    scope: local
+    mode: enforce
+  - id: shadow-user
+    identity: user
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    mode: shadow
+  - id: off-apikey
+    identity: apikey
+    capacity: 1
+    refill_rate: 0.001
+    scope: local
+    mode: off
+`)
+	headers := map[string]string{
+		"Authorization": "Bearer alice",
+		"X-API-Key":     "key-1",
+	}
+
+	first := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first request status = %d, want 200", first.Code)
+	}
+	if got := first.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Errorf("first RateLimit-Limit = %q, want 2 from enforced rule only", got)
+	}
+	if got := first.Header().Get("RateLimit-Remaining"); got != "1" {
+		t.Errorf("first RateLimit-Remaining = %q, want 1", got)
+	}
+
+	// Enforced IP bucket still allows one; shadow user bucket is now empty and
+	// would reject, but the request passes with headers from the enforced rule.
+	second := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers)
+	if second.Code != http.StatusOK {
+		t.Fatalf("second request status = %d, want 200 despite shadow would-reject", second.Code)
+	}
+	if got := second.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Errorf("second RateLimit-Limit = %q, want 2", got)
+	}
+	if got := second.Header().Get("RateLimit-Remaining"); got != "0" {
+		t.Errorf("second RateLimit-Remaining = %q, want 0", got)
+	}
+	if got := second.Header().Get("Retry-After"); got != "" {
+		t.Errorf("second Retry-After = %q, want empty", got)
+	}
+	if got := sys.gateway.Stats().ActiveBuckets; got != 2 {
+		t.Fatalf("active buckets = %d, want 2 (enforced ip + shadow user, none for off apikey)", got)
+	}
+	metrics := sys.gateway.Metrics()
+	for _, want := range []string{
+		`ratelimit_decisions_total{rule="enforced-ip",outcome="allowed"} 2`,
+		`ratelimit_would_reject_total{rule="shadow-user"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Errorf("mixed metrics missing %q:\n%s", want, metrics)
+		}
+	}
+	if strings.Contains(metrics, "off-apikey") {
+		t.Errorf("off rule appeared in metrics:\n%s", metrics)
+	}
+
+	// The enforced rule now rejects and its 429 headers still come only from
+	// the enforced rule set.
+	third := sys.request(http.MethodGet, "/resource", "203.0.113.7:1234", headers)
+	if third.Code != http.StatusTooManyRequests {
+		t.Fatalf("third request status = %d, want 429 from enforced rule", third.Code)
+	}
+	if got := third.Header().Get("RateLimit-Limit"); got != "2" {
+		t.Errorf("third RateLimit-Limit = %q, want 2", got)
+	}
+}

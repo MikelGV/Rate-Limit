@@ -29,6 +29,13 @@ Source CIDRs in `ip_allowlist` skip rules on the `ip` identity key only; `user` 
 - Missing or invalid config at startup leaves the gateway running with no rules and emits a structured `ERROR` log (`reason=config_unavailable` or `reason=invalid_config`) for alerting.
 - A limiter internal error fails open: the request passes to the upstream with no rate-limit headers, `gateway.Stats().FailOpenTotal` increments, and an `ERROR` log with `reason=limiter_error` is emitted.
 
+## Rule modes and shadow rollout
+
+- Each rule has a `mode`: `off` (no buckets and no checks), `shadow` (simulate the token bucket without rejecting or adding headers), or `enforce` (default). Modes can be changed by config reload without a deploy.
+- Shadow rules use the same bucket math as enforcement: a would-be-allowed request consumes a token, a would-be-rejected request consumes none, and the request always passes. Shadow rules never contribute rate-limit headers; only enforced rules affect response headers and rejections.
+- Switching a rule from `shadow` to `enforce` carries over its simulation buckets, so enforcement starts without a reset burst.
+- Shadow would-rejections are counted in `ratelimit_would_reject_total{rule}` and emit sampled structured logs with `rule_id`, `identity_type`, `endpoint`, a truncated `key_token`, and `mode=shadow`.
+
 ## Observability and privacy-safe logging
 
 - Metrics are exposed in Prometheus text format by `gateway.Metrics()` and `gateway.MetricsHandler()` (the gateway binary serves `/metrics` on `--metrics-listen`, default `:9090`). Metric labels are limited to `rule`, `outcome`, and fail-open `reason`; identity values are never labels.

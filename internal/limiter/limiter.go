@@ -40,6 +40,16 @@ const (
 	ScopeLocal Scope = "local"
 )
 
+// RuleMode controls whether a rule is disabled, simulated without rejecting,
+// or enforced.
+type RuleMode string
+
+const (
+	RuleModeOff     RuleMode = "off"
+	RuleModeShadow  RuleMode = "shadow"
+	RuleModeEnforce RuleMode = "enforce"
+)
+
 // EndpointMatcher matches a normalized request path exactly or by path prefix.
 type EndpointMatcher struct {
 	Exact  string
@@ -64,7 +74,17 @@ type Rule struct {
 	Capacity     int
 	RefillRate   float64 // tokens per second
 	Scope        Scope
+	Mode         RuleMode
 	Endpoints    []EndpointMatcher
+}
+
+// EffectiveMode returns the rule's mode, treating an unset mode as enforce so
+// configs written before modes existed keep their behavior.
+func (r Rule) EffectiveMode() RuleMode {
+	if r.Mode == "" {
+		return RuleModeEnforce
+	}
+	return r.Mode
 }
 
 func (r Rule) MatchesPath(normalizedPath string) bool {
@@ -81,6 +101,11 @@ func (r Rule) MatchesPath(normalizedPath string) bool {
 
 // Validate checks that a rule has enforceable bucket parameters.
 func (r Rule) Validate() error {
+	switch r.EffectiveMode() {
+	case RuleModeOff, RuleModeShadow, RuleModeEnforce:
+	default:
+		return fmt.Errorf("mode %q must be one of %q, %q, or %q", r.Mode, RuleModeOff, RuleModeShadow, RuleModeEnforce)
+	}
 	if r.Capacity <= 0 {
 		return fmt.Errorf("capacity must be positive, got %d", r.Capacity)
 	}
@@ -172,6 +197,24 @@ func (l *Limiter) Stats() Stats {
 	return Stats{ActiveBuckets: len(l.buckets), Evictions: l.evicted}
 }
 
+// PruneRules drops every bucket whose rule ID is not in keep. It is used when
+// a config reload turns a rule off or removes it, since an off rule has no
+// buckets.
+func (l *Limiter) PruneRules(keep map[string]struct{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for key := range l.buckets {
+		if _, ok := keep[key.ruleID]; ok {
+			continue
+		}
+		delete(l.buckets, key)
+		if node := l.nodes[key]; node != nil {
+			l.order.Remove(node)
+			delete(l.nodes, key)
+		}
+	}
+}
+
 // Check applies one all-or-nothing check across every supplied rule/identity
 // key pair. If every bucket has a token, one token is consumed from each. If
 // any bucket is empty, nothing is consumed and no bucket state is mutated.
@@ -189,9 +232,23 @@ func (l *Limiter) Peek(checks []Check, bucketCap int) (Decision, error) {
 }
 
 func (l *Limiter) evaluate(checks []Check, consume bool, bucketCap int) (Decision, error) {
-	if len(checks) == 0 {
+	active := make([]Check, 0, len(checks))
+	for _, check := range checks {
+		mode := check.Rule.EffectiveMode()
+		if mode == RuleModeOff {
+			// An off rule has no buckets and makes no decisions.
+			continue
+		}
+		if mode != RuleModeShadow && mode != RuleModeEnforce {
+			return Decision{}, fmt.Errorf("%w: rule %q: mode %q must be one of %q, %q, or %q",
+				ErrInvalidCheck, check.Rule.ID, check.Rule.Mode, RuleModeOff, RuleModeShadow, RuleModeEnforce)
+		}
+		active = append(active, check)
+	}
+	if len(active) == 0 {
 		return Decision{Allowed: true}, nil
 	}
+	checks = active
 	if err := validateChecks(checks); err != nil {
 		return Decision{}, err
 	}
