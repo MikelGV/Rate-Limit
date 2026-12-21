@@ -13,7 +13,13 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+
 	"github.com/MikelGV/Rate-Limit/internal/clock"
+	"github.com/MikelGV/Rate-Limit/internal/config"
+	"github.com/MikelGV/Rate-Limit/internal/controlpb"
+	"github.com/MikelGV/Rate-Limit/internal/controlplane"
 	"github.com/MikelGV/Rate-Limit/internal/gateway"
 )
 
@@ -34,12 +40,32 @@ func main() {
 	}
 
 	source := func() ([]byte, error) { return os.ReadFile(*configPath) }
+
+	var controllerConn *grpc.ClientConn
+	var controlClient gateway.ControlPlaneClient
+	if data, err := source(); err == nil {
+		if snapshot, parseErr := config.Parse(data); parseErr == nil && snapshot.Controller.Address != "" {
+			conn, dialErr := grpc.NewClient(snapshot.Controller.Address,
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if dialErr != nil {
+				logger.Error("controller client setup failed", "error", dialErr)
+			} else {
+				controllerConn = conn
+				controlClient = controlplane.NewClient(controlpb.NewControlPlaneClient(conn), snapshot.Controller.Token)
+			}
+		}
+	}
+	if controllerConn != nil {
+		defer controllerConn.Close()
+	}
+
 	gw := gateway.New(gateway.Options{
 		Clock:         clock.System{},
 		ConfigSource:  source,
 		Logger:        logger,
 		Validator:     gateway.StubValidator{},
 		ClusterSecret: *clusterSecret,
+		ControlPlane:  controlClient,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

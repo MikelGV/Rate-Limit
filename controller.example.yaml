@@ -1,0 +1,11 @@
+# Controller local config. Missing or invalid config leaves the controller in
+# "off" mode with an error log and rejects unauthenticated exchange calls.
+#
+# mode: off skips share computation; observe computes and logs shares without
+# serving directives; apply serves directives. The walking skeleton serves the
+# live instance count N and no directives yet.
+mode: apply
+listen: :9091
+# Shared bearer token; instances send it as grpc metadata authorization.
+token: change-me
+sync_interval: 1s

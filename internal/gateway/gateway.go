@@ -17,6 +17,7 @@ import (
 
 	"github.com/MikelGV/Rate-Limit/internal/clock"
 	"github.com/MikelGV/Rate-Limit/internal/config"
+	"github.com/MikelGV/Rate-Limit/internal/controlpb"
 	"github.com/MikelGV/Rate-Limit/internal/keytoken"
 	"github.com/MikelGV/Rate-Limit/internal/limiter"
 	"github.com/MikelGV/Rate-Limit/internal/metrics"
@@ -40,6 +41,12 @@ type Limiter interface {
 	Stats() limiter.Stats
 }
 
+// ControlPlaneClient exchanges one report/directive message with the
+// controller. Gateway enforcement never waits on it.
+type ControlPlaneClient interface {
+	Exchange(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error)
+}
+
 // Event reasons are attached to structured logs so alerting rules can select
 // on stable values.
 const (
@@ -57,6 +64,7 @@ type Options struct {
 	Validator     Validator
 	Limiter       Limiter
 	ClusterSecret string
+	ControlPlane  ControlPlaneClient
 }
 
 // Stats is a snapshot of gateway-local limiter and config health.
@@ -76,6 +84,7 @@ type Gateway struct {
 	validator     Validator
 	limiter       Limiter
 	clusterSecret string
+	controlClient ControlPlaneClient
 	metrics       *metrics.Registry
 	snapshot      atomic.Pointer[config.Snapshot]
 
@@ -87,6 +96,22 @@ type Gateway struct {
 	pollMu      sync.Mutex
 	lastPoll    time.Time
 	configBytes []byte
+
+	controlMu     sync.RWMutex
+	hasSynced     bool
+	instanceCount int
+	directives    map[directiveKey]directiveEntry
+	syncCallMu    sync.Mutex
+}
+
+type directiveKey struct {
+	ruleID   string
+	keyToken string
+}
+
+type directiveEntry struct {
+	share     float64
+	expiresAt time.Time
 }
 
 // New builds a gateway and loads the startup config. Missing or invalid
@@ -118,7 +143,10 @@ func New(opts Options) *Gateway {
 		validator:     validator,
 		limiter:       limiterCore,
 		clusterSecret: opts.ClusterSecret,
+		controlClient: opts.ControlPlane,
 		metrics:       registry,
+		instanceCount: 1,
+		directives:    make(map[directiveKey]directiveEntry),
 	}
 	g.snapshot.Store(&config.Snapshot{
 		BucketCap:              limiter.DefaultBucketCap,
@@ -215,8 +243,10 @@ func (g *Gateway) pollConfig(startup bool) {
 		g.metrics.SetConfigVersion(version)
 	}
 	g.snapshot.Store(snapshot)
+	g.updateStartupInstanceHint(snapshot)
 	if changed {
 		g.pruneInactiveRuleBuckets(snapshot)
+		g.applyGlobalRefillRates(snapshot, g.clock.Now())
 	}
 }
 
@@ -236,6 +266,154 @@ func (g *Gateway) pruneInactiveRuleBuckets(snapshot *config.Snapshot) {
 	pruner.PruneRules(keep)
 }
 
+func (g *Gateway) updateStartupInstanceHint(snapshot *config.Snapshot) {
+	g.controlMu.Lock()
+	defer g.controlMu.Unlock()
+	if !g.hasSynced && snapshot.InstanceCountHint > 0 {
+		g.instanceCount = snapshot.InstanceCountHint
+	}
+}
+
+// InstanceCount returns the instance count currently used for default shares.
+func (g *Gateway) InstanceCount() int {
+	g.controlMu.RLock()
+	defer g.controlMu.RUnlock()
+	if g.instanceCount < 1 {
+		return 1
+	}
+	return g.instanceCount
+}
+
+// SyncOnce performs one report/directive exchange with the controller. Errors
+// and deadlines are treated as missed intervals and never affect the request
+// path.
+func (g *Gateway) SyncOnce(ctx context.Context) {
+	if g.controlClient == nil {
+		return
+	}
+	g.syncCallMu.Lock()
+	defer g.syncCallMu.Unlock()
+
+	snapshot := g.snapshot.Load()
+	timeout := snapshot.Controller.Timeout
+	if timeout <= 0 {
+		timeout = config.DefaultControllerTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	resp, err := g.controlClient.Exchange(callCtx, &controlpb.ExchangeRequest{
+		InstanceId: snapshot.InstanceID,
+		Report:     &controlpb.Report{},
+	})
+	now := g.clock.Now()
+	if err == nil && callCtx.Err() != nil {
+		// A late response arriving after the sub-interval deadline is a
+		// missed interval, not a usable exchange.
+		err = callCtx.Err()
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			g.logger.Warn("control plane exchange failed", "error", err)
+		}
+		g.applyGlobalRefillRates(snapshot, now)
+		return
+	}
+	g.applyExchangeResponse(resp, now)
+	g.applyGlobalRefillRates(snapshot, now)
+}
+
+func (g *Gateway) applyExchangeResponse(resp *controlpb.ExchangeResponse, now time.Time) {
+	g.controlMu.Lock()
+	defer g.controlMu.Unlock()
+	if resp == nil {
+		return
+	}
+	if resp.InstanceCount > 0 {
+		g.instanceCount = int(resp.InstanceCount)
+	}
+	g.hasSynced = true
+	next := make(map[directiveKey]directiveEntry, len(resp.Directives))
+	for _, directive := range resp.Directives {
+		if directive == nil || directive.RuleId == "" || directive.KeyToken == "" {
+			continue
+		}
+		share := directive.Share
+		if math.IsNaN(share) || math.IsInf(share, 0) || share <= 0 || share > 1+1e-9 {
+			continue
+		}
+		if directive.TtlMillis <= 0 || directive.TtlMillis > int64(math.MaxInt64)/int64(time.Millisecond) {
+			continue
+		}
+		ttl := time.Duration(directive.TtlMillis) * time.Millisecond
+		expiresAt := now.Add(ttl)
+		if !expiresAt.After(now) {
+			continue
+		}
+		next[directiveKey{ruleID: directive.RuleId, keyToken: directive.KeyToken}] = directiveEntry{
+			share:     share,
+			expiresAt: expiresAt,
+		}
+	}
+	g.directives = next
+}
+
+func (g *Gateway) shareFor(rule limiter.Rule, identityKey string, snapshot *config.Snapshot, now time.Time) float64 {
+	if rule.Scope != limiter.ScopeGlobal {
+		return 1
+	}
+	token := keytoken.Derive(g.clusterSecretFor(snapshot), identityKey)
+	g.controlMu.RLock()
+	defer g.controlMu.RUnlock()
+	n := g.instanceCount
+	if n < 1 {
+		n = 1
+	}
+	share := 1 / float64(n)
+	if entry, ok := g.directives[directiveKey{ruleID: rule.ID, keyToken: token}]; ok && now.Before(entry.expiresAt) {
+		share = entry.share
+	}
+	return share
+}
+
+func (g *Gateway) effectiveRule(rule limiter.Rule, identityKey string, snapshot *config.Snapshot, now time.Time) limiter.Rule {
+	if rule.Scope != limiter.ScopeGlobal {
+		return rule
+	}
+	rule.RefillRate *= g.shareFor(rule, identityKey, snapshot, now)
+	return rule
+}
+
+func (g *Gateway) applyGlobalRefillRates(snapshot *config.Snapshot, now time.Time) {
+	if snapshot == nil {
+		return
+	}
+	g.controlMu.Lock()
+	for key, entry := range g.directives {
+		if !now.Before(entry.expiresAt) {
+			delete(g.directives, key)
+		}
+	}
+	g.controlMu.Unlock()
+
+	updater, ok := g.limiter.(interface {
+		UpdateRefillRates(now time.Time, rateFor map[string]func(identityKey string) float64)
+	})
+	if !ok {
+		return
+	}
+	rates := make(map[string]func(identityKey string) float64)
+	for _, rule := range snapshot.Rules {
+		if rule.Scope != limiter.ScopeGlobal {
+			continue
+		}
+		ruleCopy := rule
+		rates[ruleCopy.ID] = func(identityKey string) float64 {
+			return ruleCopy.RefillRate * g.shareFor(ruleCopy, identityKey, snapshot, now)
+		}
+	}
+	updater.UpdateRefillRates(now, rates)
+}
+
 func (g *Gateway) logConfigFailure(startup bool, reason, startupMsg, reloadMsg string, err any) {
 	g.configReloadFailures.Add(1)
 	g.metrics.IncConfigReloadFailure()
@@ -246,8 +424,23 @@ func (g *Gateway) logConfigFailure(startup bool, reason, startupMsg, reloadMsg s
 	g.logger.Error(msg, "reason", reason, "error", err)
 }
 
-// Run polls the config every ConfigPollInterval until ctx is done.
+// Run polls the config every ConfigPollInterval and exchanges reports with the
+// controller every sync interval until ctx is done.
 func (g *Gateway) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		g.runConfigPoll(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		g.runReporter(ctx)
+	}()
+	wg.Wait()
+}
+
+func (g *Gateway) runConfigPoll(ctx context.Context) {
 	ticker := time.NewTicker(ConfigPollInterval)
 	defer ticker.Stop()
 	for {
@@ -258,6 +451,46 @@ func (g *Gateway) Run(ctx context.Context) {
 			g.PollIfDue()
 		}
 	}
+}
+
+func (g *Gateway) runReporter(ctx context.Context) {
+	if g.controlClient == nil {
+		return
+	}
+	for {
+		interval := g.currentSyncInterval()
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		start := time.Now()
+		g.SyncOnce(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		wait := interval - time.Since(start)
+		if wait <= 0 {
+			continue
+		}
+		delay := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			delay.Stop()
+			return
+		case <-delay.C:
+		}
+	}
+}
+
+func (g *Gateway) currentSyncInterval() time.Duration {
+	snapshot := g.snapshot.Load()
+	if snapshot != nil && snapshot.SyncInterval > 0 {
+		return snapshot.SyncInterval
+	}
+	return config.DefaultSyncInterval
 }
 
 // Wrap returns an HTTP handler that enforces the current config and forwards
@@ -291,13 +524,17 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 
 		// The pre-auth check protects credential validation without consuming
 		// tokens, so a later post-auth rejection cannot spend an IP token.
+		now := g.clock.Now()
 		preAuth := make([]limiter.Check, 0, len(applicable))
 		if hasAddr && !allowlisted {
 			for _, rule := range applicable {
 				// Shadow rules never reject, so their simulation happens in the
 				// post-auth authoritative check only.
 				if rule.IdentityType == limiter.IdentityIP && rule.EffectiveMode() == limiter.RuleModeEnforce {
-					preAuth = append(preAuth, limiter.Check{Rule: rule, IdentityKey: ipKey})
+					preAuth = append(preAuth, limiter.Check{
+						Rule:        g.effectiveRule(rule, ipKey, snapshot, now),
+						IdentityKey: ipKey,
+					})
 				}
 			}
 		}
@@ -346,7 +583,10 @@ func (g *Gateway) Wrap(next http.Handler) http.Handler {
 				}
 				identityKey = apiKeyIdentityKey(credentials.APIKey)
 			}
-			check := limiter.Check{Rule: rule, IdentityKey: identityKey}
+			check := limiter.Check{
+				Rule:        g.effectiveRule(rule, identityKey, snapshot, now),
+				IdentityKey: identityKey,
+			}
 			if rule.EffectiveMode() == limiter.RuleModeShadow {
 				shadow = append(shadow, check)
 			} else {
