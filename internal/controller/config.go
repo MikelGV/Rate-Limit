@@ -33,30 +33,54 @@ const (
 	// LivenessIntervals is how many sync intervals an instance stays live
 	// after its last authenticated exchange.
 	LivenessIntervals = 3
+	// DefaultKDirective is the maximum number of directives returned per
+	// exchange, ordered by aggregate demand.
+	DefaultKDirective = 1000
+	// DefaultShareFloorFraction is the share floor as a fraction of the
+	// default share 1/N.
+	DefaultShareFloorFraction = 0.1
+	// DefaultDirectiveTTLIntervals is how many sync intervals a directive
+	// remains valid before the instance falls back to the default share.
+	DefaultDirectiveTTLIntervals = 3
+	// DefaultEWMAIntervals is the demand smoothing time constant in sync
+	// intervals.
+	DefaultEWMAIntervals = 3
 )
 
 // Config is the controller's local YAML configuration.
 type Config struct {
-	Mode         Mode
-	Listen       string
-	Token        string
-	SyncInterval time.Duration
+	Mode                  Mode
+	Listen                string
+	Token                 string
+	SyncInterval          time.Duration
+	KDirective            int
+	ShareFloor            float64 // fraction of the default share 1/N
+	DirectiveTTLIntervals int
+	EWMAIntervals         int
 }
 
 // DefaultConfig is the safe fallback: controller off, no token, default listen.
 func DefaultConfig() Config {
 	return Config{
-		Mode:         ModeOff,
-		Listen:       DefaultListen,
-		SyncInterval: DefaultSyncInterval,
+		Mode:                  ModeOff,
+		Listen:                DefaultListen,
+		SyncInterval:          DefaultSyncInterval,
+		KDirective:            DefaultKDirective,
+		ShareFloor:            DefaultShareFloorFraction,
+		DirectiveTTLIntervals: DefaultDirectiveTTLIntervals,
+		EWMAIntervals:         DefaultEWMAIntervals,
 	}
 }
 
 type rawConfig struct {
-	Mode         string  `yaml:"mode"`
-	Listen       *string `yaml:"listen"`
-	Token        string  `yaml:"token"`
-	SyncInterval *string `yaml:"sync_interval"`
+	Mode                  string   `yaml:"mode"`
+	Listen                *string  `yaml:"listen"`
+	Token                 string   `yaml:"token"`
+	SyncInterval          *string  `yaml:"sync_interval"`
+	KDirective            *int     `yaml:"k_directive"`
+	ShareFloor            *float64 `yaml:"share_floor"`
+	DirectiveTTLIntervals *int     `yaml:"directive_ttl_intervals"`
+	EWMAIntervals         *int     `yaml:"ewma_intervals"`
 }
 
 // ParseConfig validates controller YAML. A missing mode defaults to off.
@@ -99,6 +123,31 @@ func ParseConfig(data []byte) (Config, error) {
 			return Config{}, fmt.Errorf("sync_interval must be positive, got %s", *raw.SyncInterval)
 		}
 		cfg.SyncInterval = interval
+	}
+	if raw.KDirective != nil {
+		if *raw.KDirective <= 0 {
+			return Config{}, fmt.Errorf("k_directive must be positive, got %d", *raw.KDirective)
+		}
+		cfg.KDirective = *raw.KDirective
+	}
+	if raw.ShareFloor != nil {
+		floor := *raw.ShareFloor
+		if floor != floor || floor < 0 || floor > 1 {
+			return Config{}, fmt.Errorf("share_floor must be between 0 and 1, got %v", floor)
+		}
+		cfg.ShareFloor = floor
+	}
+	if raw.DirectiveTTLIntervals != nil {
+		if *raw.DirectiveTTLIntervals <= 0 {
+			return Config{}, fmt.Errorf("directive_ttl_intervals must be positive, got %d", *raw.DirectiveTTLIntervals)
+		}
+		cfg.DirectiveTTLIntervals = *raw.DirectiveTTLIntervals
+	}
+	if raw.EWMAIntervals != nil {
+		if *raw.EWMAIntervals <= 0 {
+			return Config{}, fmt.Errorf("ewma_intervals must be positive, got %d", *raw.EWMAIntervals)
+		}
+		cfg.EWMAIntervals = *raw.EWMAIntervals
 	}
 	cfg.Token = raw.Token
 	if cfg.Mode != ModeOff && strings.TrimSpace(cfg.Token) == "" {
