@@ -8,11 +8,30 @@ import (
 	"math"
 	"net/netip"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/MikelGV/Rate-Limit/internal/limiter"
 )
+
+// DefaultSyncInterval is the default interval between reports and directive
+// exchanges with the controller.
+const DefaultSyncInterval = time.Second
+
+// DefaultControllerTimeout is the default RPC deadline when not configured.
+const DefaultControllerTimeout = 500 * time.Millisecond
+
+// GlobalRuleMinWindowMultiplier is how many sync intervals a global rule's
+// refill window must cover.
+const GlobalRuleMinWindowMultiplier = 10
+
+// ControllerConfig configures how this instance reaches the controller.
+type ControllerConfig struct {
+	Address string
+	Token   string
+	Timeout time.Duration
+}
 
 // Snapshot is a validated, immutable view of the local YAML config.
 type Snapshot struct {
@@ -22,15 +41,29 @@ type Snapshot struct {
 	BucketCap              int
 	ClusterSecret          string
 	RejectionLogSampleRate float64
+	SyncInterval           time.Duration
+	InstanceID             string
+	InstanceCountHint      int
+	Controller             ControllerConfig
 }
 
 type rawConfig struct {
-	TrustedProxies         []string  `yaml:"trusted_proxies"`
-	IPAllowlist            []string  `yaml:"ip_allowlist"`
-	Rules                  []rawRule `yaml:"rules"`
-	BucketCap              *int      `yaml:"bucket_cap"`
-	ClusterSecret          string    `yaml:"cluster_secret"`
-	RejectionLogSampleRate *float64  `yaml:"rejection_log_sample_rate"`
+	TrustedProxies         []string       `yaml:"trusted_proxies"`
+	IPAllowlist            []string       `yaml:"ip_allowlist"`
+	Rules                  []rawRule      `yaml:"rules"`
+	BucketCap              *int           `yaml:"bucket_cap"`
+	ClusterSecret          string         `yaml:"cluster_secret"`
+	RejectionLogSampleRate *float64       `yaml:"rejection_log_sample_rate"`
+	SyncInterval           *string        `yaml:"sync_interval"`
+	InstanceID             string         `yaml:"instance_id"`
+	InstanceCountHint      *int           `yaml:"instance_count_hint"`
+	Controller             *rawController `yaml:"controller"`
+}
+
+type rawController struct {
+	Address string  `yaml:"address"`
+	Token   string  `yaml:"token"`
+	Timeout *string `yaml:"timeout"`
 }
 
 type rawRule struct {
@@ -65,6 +98,25 @@ func Parse(data []byte) (*Snapshot, error) {
 		BucketCap:              limiter.DefaultBucketCap,
 		ClusterSecret:          raw.ClusterSecret,
 		RejectionLogSampleRate: 1,
+		SyncInterval:           DefaultSyncInterval,
+		InstanceID:             strings.TrimSpace(raw.InstanceID),
+		InstanceCountHint:      1,
+	}
+	if raw.SyncInterval != nil {
+		interval, err := time.ParseDuration(strings.TrimSpace(*raw.SyncInterval))
+		if err != nil {
+			return nil, fmt.Errorf("invalid sync_interval: %w", err)
+		}
+		if interval <= 0 {
+			return nil, fmt.Errorf("sync_interval must be positive, got %s", *raw.SyncInterval)
+		}
+		snapshot.SyncInterval = interval
+	}
+	if raw.InstanceCountHint != nil {
+		if *raw.InstanceCountHint <= 0 {
+			return nil, fmt.Errorf("instance_count_hint must be positive, got %d", *raw.InstanceCountHint)
+		}
+		snapshot.InstanceCountHint = *raw.InstanceCountHint
 	}
 	if raw.BucketCap != nil {
 		if *raw.BucketCap <= 0 {
@@ -79,6 +131,11 @@ func Parse(data []byte) (*Snapshot, error) {
 		}
 		snapshot.RejectionLogSampleRate = rate
 	}
+	controllerConfig, err := compileController(raw.Controller, snapshot.SyncInterval, snapshot.InstanceID)
+	if err != nil {
+		return nil, err
+	}
+	snapshot.Controller = controllerConfig
 	for _, proxy := range raw.TrustedProxies {
 		prefix, err := parseIPOrCIDR(proxy)
 		if err != nil {
@@ -96,7 +153,7 @@ func Parse(data []byte) (*Snapshot, error) {
 
 	seenIDs := make(map[string]struct{}, len(raw.Rules))
 	for i, rule := range raw.Rules {
-		compiled, err := compileRule(rule)
+		compiled, err := compileRule(rule, snapshot.SyncInterval)
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d]: %w", i, err)
 		}
@@ -109,7 +166,44 @@ func Parse(data []byte) (*Snapshot, error) {
 	return snapshot, nil
 }
 
-func compileRule(raw rawRule) (limiter.Rule, error) {
+func compileController(raw *rawController, syncInterval time.Duration, instanceID string) (ControllerConfig, error) {
+	timeout := DefaultControllerTimeout
+	if timeout >= syncInterval {
+		timeout = syncInterval / 2
+	}
+	if raw == nil {
+		return ControllerConfig{Timeout: timeout}, nil
+	}
+	config := ControllerConfig{
+		Address: strings.TrimSpace(raw.Address),
+		Token:   raw.Token,
+		Timeout: timeout,
+	}
+	if raw.Timeout != nil {
+		parsed, err := time.ParseDuration(strings.TrimSpace(*raw.Timeout))
+		if err != nil {
+			return ControllerConfig{}, fmt.Errorf("controller.timeout: %w", err)
+		}
+		if parsed <= 0 {
+			return ControllerConfig{}, fmt.Errorf("controller.timeout must be positive, got %s", *raw.Timeout)
+		}
+		config.Timeout = parsed
+	}
+	if config.Timeout >= syncInterval {
+		return ControllerConfig{}, fmt.Errorf("controller.timeout %s must be less than sync_interval %s", config.Timeout, syncInterval)
+	}
+	if config.Address != "" {
+		if strings.TrimSpace(config.Token) == "" {
+			return ControllerConfig{}, errors.New("controller.token is required when controller.address is set")
+		}
+		if instanceID == "" {
+			return ControllerConfig{}, errors.New("instance_id is required when controller.address is set")
+		}
+	}
+	return config, nil
+}
+
+func compileRule(raw rawRule, syncInterval time.Duration) (limiter.Rule, error) {
 	if strings.TrimSpace(raw.ID) == "" {
 		return limiter.Rule{}, errors.New("id is required")
 	}
@@ -119,12 +213,12 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 	default:
 		return limiter.Rule{}, fmt.Errorf("identity %q must be one of %q, %q, or %q", raw.Identity, limiter.IdentityUser, limiter.IdentityIP, limiter.IdentityAPIKey)
 	}
-	scope := limiter.Scope(raw.Scope)
+	scope := limiter.Scope(strings.TrimSpace(raw.Scope))
 	if scope == "" {
 		scope = limiter.ScopeLocal
 	}
-	if scope != limiter.ScopeLocal {
-		return limiter.Rule{}, fmt.Errorf("scope %q is not supported yet; only %q is supported", raw.Scope, limiter.ScopeLocal)
+	if scope != limiter.ScopeLocal && scope != limiter.ScopeGlobal {
+		return limiter.Rule{}, fmt.Errorf("scope %q must be one of %q or %q", raw.Scope, limiter.ScopeLocal, limiter.ScopeGlobal)
 	}
 
 	mode := limiter.RuleMode(strings.TrimSpace(raw.Mode))
@@ -145,6 +239,15 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 	}
 	if err := rule.Validate(); err != nil {
 		return limiter.Rule{}, err
+	}
+	if scope == limiter.ScopeGlobal {
+		refillWindow := float64(rule.Capacity) / rule.RefillRate
+		minWindow := float64(GlobalRuleMinWindowMultiplier) * syncInterval.Seconds()
+		if refillWindow+1e-9 < minWindow {
+			return limiter.Rule{}, fmt.Errorf(
+				"scope %q refill window %gs must be at least %dx sync_interval %s",
+				limiter.ScopeGlobal, refillWindow, GlobalRuleMinWindowMultiplier, syncInterval)
+		}
 	}
 	for j, endpoint := range raw.Endpoints {
 		matcher, err := compileEndpoint(endpoint)

@@ -460,3 +460,34 @@ func TestHeaderRoundingFloorsRemainingAndCeilsResetAndRetry(t *testing.T) {
 		t.Fatalf("rejected headers = {remaining:%d reset:%d retry:%d}, want {0 8 4}", rejected.Remaining, rejected.ResetSeconds, rejected.RetryAfterSeconds)
 	}
 }
+
+func TestUpdateRefillRatesRefillsAtOldRateThenSwitches(t *testing.T) {
+	clk := newFakeClock()
+	l := New(clk)
+	rule := Rule{ID: "global", IdentityType: IdentityIP, Capacity: 10, RefillRate: 1, Scope: ScopeGlobal}
+	key := "ip:203.0.113.7"
+	seedBucket(l, rule, key, 0, clk.Now())
+
+	clk.advance(2 * time.Second)
+	l.UpdateRefillRates(clk.Now(), map[string]func(string) float64{
+		"global": func(string) float64 { return 0.5 },
+	})
+	// 2s at the old rate 1 refilled 2 tokens before switching to 0.5/s.
+	effective := rule
+	effective.RefillRate = 0.5
+	decision := mustCheck(t, l, []Check{{Rule: effective, IdentityKey: key}})
+	if !decision.Allowed || decision.Limit != 10 || decision.Remaining != 1 || decision.ResetSeconds != 18 {
+		t.Fatalf("decision after rate switch = %+v, want allowed limit=10 remaining=1 reset=18", decision)
+	}
+
+	// An unchanged rate leaves the bucket untouched.
+	before := *l.buckets[bucketKey{ruleID: rule.ID, identityKey: key}]
+	clk.advance(time.Second)
+	l.UpdateRefillRates(clk.Now(), map[string]func(string) float64{
+		"global": func(string) float64 { return 0.5 },
+	})
+	after := *l.buckets[bucketKey{ruleID: rule.ID, identityKey: key}]
+	if after != before {
+		t.Fatalf("unchanged rate mutated bucket: before=%+v after=%+v", before, after)
+	}
+}

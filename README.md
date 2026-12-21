@@ -36,6 +36,17 @@ Source CIDRs in `ip_allowlist` skip rules on the `ip` identity key only; `user` 
 - Switching a rule from `shadow` to `enforce` carries over its simulation buckets, so enforcement starts without a reset burst.
 - Shadow would-rejections are counted in `ratelimit_would_reject_total{rule}` and emit sampled structured logs with `rule_id`, `identity_type`, `endpoint`, a truncated `key_token`, and `mode=shadow`.
 
+
+## Global rules and controller walking skeleton
+
+- Rules may set `scope: global`. A global rule is accepted only when its refill window (`capacity / refill_rate`) is at least 10x the configured `sync_interval` (default `1s`). Invalid global rules reject the config, just like other invalid rules.
+- Each gateway config has an `instance_id`, an `instance_count_hint` (default 1), and a `controller` block (`address`, `token`, `timeout`). The timeout is a sub-interval RPC deadline (default `500ms`, or half the sync interval when that is smaller).
+- A separate controller binary (`cmd/controller`) reads its own YAML config (`controller.example.yaml`): `mode` (`off`, `observe`, or `apply`), `listen`, shared bearer `token`, and `sync_interval`. A missing or invalid controller config leaves it in `off` with an error log and rejects exchange calls, rather than serving unsafe state.
+- The control-plane contract is `proto/control/v1/control.proto` (generated code in `internal/controlpb`): one unary `Exchange` RPC per sync interval carrying the instance ID and a hot-key `Report` (empty for a heartbeat), returning the live instance count `N` and any directives. Calls use `authorization: Bearer <token>` gRPC metadata.
+- The controller counts instances seen within 3 sync intervals as live and returns `N` in every response. Before the first successful exchange an instance uses `instance_count_hint`; afterward it caches `N`, and scale events update it within about 3 sync intervals.
+- Global-rule buckets keep the full capacity `C` and refill at `(share) * R`, using the default share `1/N` when no live directive exists. Directives received in a response replace the instance's directive table and expire after their TTL. Applying a rate change refills at the old rate up to that moment, then switches.
+- RPC timeouts, late responses, and authentication failures are missed intervals: they are logged and leave the cached `N`, directives, and request path untouched. Gateway requests never wait on the controller. The background reporter runs every sync interval while `Gateway.Run` is active.
+
 ## Observability and privacy-safe logging
 
 - Metrics are exposed in Prometheus text format by `gateway.Metrics()` and `gateway.MetricsHandler()` (the gateway binary serves `/metrics` on `--metrics-listen`, default `:9090`). Metric labels are limited to `rule`, `outcome`, and fail-open `reason`; identity values are never labels.

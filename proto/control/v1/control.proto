@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package ratelimit.control.v1;
+
+option go_package = "github.com/MikelGV/Rate-Limit/internal/controlpb;controlpb";
+
+// ControlPlane is the controller contract. Gateway instances exchange one
+// unary message per sync interval carrying their instance ID and a hot-key
+// report (an empty report is a heartbeat), and receive the live instance count
+// and current directives.
+service ControlPlane {
+  rpc Exchange(ExchangeRequest) returns (ExchangeResponse);
+}
+
+message ExchangeRequest {
+  string instance_id = 1;
+  Report report = 2;
+}
+
+// Report contains only key tokens, never raw identity values.
+message Report {
+  repeated HotKeyUsage hot_keys = 1;
+}
+
+message HotKeyUsage {
+  string rule_id = 1;
+  string key_token = 2;
+  uint64 allowed = 3;
+  uint64 rejected = 4;
+}
+
+message ExchangeResponse {
+  uint32 instance_count = 1;
+  repeated Directive directives = 2;
+}
+
+message Directive {
+  string rule_id = 1;
+  string key_token = 2;
+  double share = 3;
+  int64 ttl_millis = 4;
+}

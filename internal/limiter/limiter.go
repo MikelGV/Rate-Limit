@@ -37,7 +37,8 @@ const (
 type Scope string
 
 const (
-	ScopeLocal Scope = "local"
+	ScopeLocal  Scope = "local"
+	ScopeGlobal Scope = "global"
 )
 
 // RuleMode controls whether a rule is disabled, simulated without rejecting,
@@ -101,6 +102,15 @@ func (r Rule) MatchesPath(normalizedPath string) bool {
 
 // Validate checks that a rule has enforceable bucket parameters.
 func (r Rule) Validate() error {
+	scope := r.Scope
+	if scope == "" {
+		scope = ScopeLocal
+	}
+	switch scope {
+	case ScopeLocal, ScopeGlobal:
+	default:
+		return fmt.Errorf("scope %q must be one of %q or %q", r.Scope, ScopeLocal, ScopeGlobal)
+	}
 	switch r.EffectiveMode() {
 	case RuleModeOff, RuleModeShadow, RuleModeEnforce:
 	default:
@@ -212,6 +222,33 @@ func (l *Limiter) PruneRules(keep map[string]struct{}) {
 			l.order.Remove(node)
 			delete(l.nodes, key)
 		}
+	}
+}
+
+// UpdateRefillRates applies new refill rates to existing buckets at now. A
+// bucket refills at its previous rate up to now and then switches to the rate
+// returned by rateFor for its identity key, without changing its token count.
+// Buckets whose rate is unchanged are left untouched.
+func (l *Limiter) UpdateRefillRates(now time.Time, rateFor map[string]func(identityKey string) float64) {
+	if len(rateFor) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for key, state := range l.buckets {
+		lookup := rateFor[key.ruleID]
+		if lookup == nil {
+			continue
+		}
+		newRate := lookup(key.identityKey)
+		if math.IsNaN(newRate) || math.IsInf(newRate, 0) || newRate <= 0 || newRate == state.refillRate {
+			continue
+		}
+		if err := validateBucket(*state); err != nil {
+			continue
+		}
+		refill(state, now)
+		state.refillRate = newRate
 	}
 }
 
