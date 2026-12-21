@@ -39,6 +39,7 @@ type rawRule struct {
 	Capacity   int           `yaml:"capacity"`
 	RefillRate float64       `yaml:"refill_rate"`
 	Scope      string        `yaml:"scope"`
+	Mode       string        `yaml:"mode"`
 	Endpoints  []rawEndpoint `yaml:"endpoints"`
 }
 
@@ -126,12 +127,21 @@ func compileRule(raw rawRule) (limiter.Rule, error) {
 		return limiter.Rule{}, fmt.Errorf("scope %q is not supported yet; only %q is supported", raw.Scope, limiter.ScopeLocal)
 	}
 
+	mode := limiter.RuleMode(strings.TrimSpace(raw.Mode))
+	if mode == "" {
+		mode = limiter.RuleModeEnforce
+	}
+	if mode != limiter.RuleModeOff && mode != limiter.RuleModeShadow && mode != limiter.RuleModeEnforce {
+		return limiter.Rule{}, fmt.Errorf("mode %q must be one of %q, %q, or %q", raw.Mode, limiter.RuleModeOff, limiter.RuleModeShadow, limiter.RuleModeEnforce)
+	}
+
 	rule := limiter.Rule{
 		ID:           raw.ID,
 		IdentityType: identity,
 		Capacity:     raw.Capacity,
 		RefillRate:   raw.RefillRate,
 		Scope:        scope,
+		Mode:         mode,
 	}
 	if err := rule.Validate(); err != nil {
 		return limiter.Rule{}, err
