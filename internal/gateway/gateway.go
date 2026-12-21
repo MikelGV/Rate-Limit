@@ -26,6 +26,10 @@ import (
 // ConfigPollInterval is how often the gateway re-reads the local YAML config.
 const ConfigPollInterval = 2 * time.Second
 
+// StaleDirectiveSyncIntervals is how many sync intervals without a successful
+// controller exchange mark this instance's directives stale for alerting.
+const StaleDirectiveSyncIntervals = 10
+
 const defaultClusterSecret = "ratelimit-default-cluster-secret"
 
 const (
@@ -76,6 +80,7 @@ type Stats struct {
 	HotKeys              int
 	ActiveDirectives     int
 	GlobalSyncAgeSeconds float64
+	DirectivesStale      bool
 }
 
 // Gateway is the assembled HTTP gateway: config reload, identity extraction,
@@ -175,6 +180,7 @@ func New(opts Options) *Gateway {
 // global-layer health counts.
 func (g *Gateway) Stats() Stats {
 	limiterStats := g.limiter.Stats()
+	snapshot := g.snapshot.Load()
 	now := g.clock.Now()
 	g.controlMu.RLock()
 	activeDirectives := 0
@@ -192,6 +198,10 @@ func (g *Gateway) Stats() Stats {
 			syncAge = 0
 		}
 	}
+	stale := false
+	if g.controlClient != nil && hasEnabledGlobalRule(snapshot) {
+		stale = syncAge > float64(StaleDirectiveSyncIntervals)*syncIntervalFor(snapshot).Seconds()
+	}
 	return Stats{
 		Stats:                limiterStats,
 		FailOpenTotal:        g.failOpenTotal.Load(),
@@ -200,7 +210,20 @@ func (g *Gateway) Stats() Stats {
 		HotKeys:              int(g.hotKeyGauge.Load()),
 		ActiveDirectives:     activeDirectives,
 		GlobalSyncAgeSeconds: syncAge,
+		DirectivesStale:      stale,
 	}
+}
+
+func hasEnabledGlobalRule(snapshot *config.Snapshot) bool {
+	if snapshot == nil {
+		return false
+	}
+	for _, rule := range snapshot.Rules {
+		if rule.Scope == limiter.ScopeGlobal && rule.EffectiveMode() != limiter.RuleModeOff {
+			return true
+		}
+	}
+	return false
 }
 
 // Metrics returns the current metrics in Prometheus text exposition format.
@@ -211,6 +234,7 @@ func (g *Gateway) Metrics() string {
 		HotKeys:              stats.HotKeys,
 		ActiveDirectives:     stats.ActiveDirectives,
 		GlobalSyncAgeSeconds: stats.GlobalSyncAgeSeconds,
+		DirectivesStale:      stats.DirectivesStale,
 	})
 	return buf.String()
 }
@@ -595,7 +619,10 @@ func (g *Gateway) runReporter(ctx context.Context) {
 }
 
 func (g *Gateway) currentSyncInterval() time.Duration {
-	snapshot := g.snapshot.Load()
+	return syncIntervalFor(g.snapshot.Load())
+}
+
+func syncIntervalFor(snapshot *config.Snapshot) time.Duration {
 	if snapshot != nil && snapshot.SyncInterval > 0 {
 		return snapshot.SyncInterval
 	}
