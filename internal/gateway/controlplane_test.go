@@ -677,6 +677,43 @@ rules:
 	}
 }
 
+func TestGlobalOvershootRatioHistogramObservedPerInterval(t *testing.T) {
+	client := controlFunc(func(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error) {
+		return &controlpb.ExchangeResponse{InstanceCount: 1}, nil
+	})
+	sys := newTestSystemWithOptions(t, globalRuleConfig, gateway.Options{ControlPlane: client})
+	// Ten allowed (draining capacity 10) and six rejected requests for one hot
+	// key in the interval. With the instance-count hint N=2 and no directive
+	// yet, the effective limit is 0.5 * 1 = 0.5 tokens/s, so the ratio is
+	// (10/1s) / 0.5 = 20.
+	for i := 0; i < 10; i++ {
+		if rec := sys.requestFrom("203.0.113.7", "/"); rec.Code != http.StatusOK {
+			t.Fatalf("allowed request %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	for i := 0; i < 6; i++ {
+		if rec := sys.requestFrom("203.0.113.7", "/"); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("rejected request %d status = %d, want 429", i+1, rec.Code)
+		}
+	}
+	sys.gateway.SyncOnce(context.Background())
+
+	metrics := sys.gateway.Metrics()
+	for _, want := range []string{
+		"# TYPE ratelimit_global_overshoot_ratio histogram",
+		`ratelimit_global_overshoot_ratio_bucket{rule="sustained",le="+Inf"} 1`,
+		`ratelimit_global_overshoot_ratio_sum{rule="sustained"} 20`,
+		`ratelimit_global_overshoot_ratio_count{rule="sustained"} 1`,
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Errorf("metrics missing %q:\n%s", want, metrics)
+		}
+	}
+	if strings.Contains(metrics, "203.0.113") {
+		t.Errorf("metrics leaked a raw identity value:\n%s", metrics)
+	}
+}
+
 func TestStaleDirectiveStateIsExposedThroughMetrics(t *testing.T) {
 	failing := false
 	client := controlFunc(func(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error) {

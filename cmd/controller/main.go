@@ -6,6 +6,7 @@ import (
 	"flag"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 func main() {
 	configPath := flag.String("config", "controller.yaml", "path to the controller YAML config file")
 	listenOverride := flag.String("listen", "", "override the gRPC listen address from config")
+	metricsAddr := flag.String("metrics-listen", ":9092", "address for the controller /metrics endpoint (empty disables it)")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -46,6 +48,29 @@ func main() {
 		<-ctx.Done()
 		server.GracefulStop()
 	}()
+
+	var metricsServer *http.Server
+	if *metricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", service.MetricsHandler())
+		metricsServer = &http.Server{
+			Addr:              *metricsAddr,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+		}
+		go func() {
+			logger.Info("controller metrics listening", "addr", *metricsAddr)
+			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("controller metrics server failed", "error", err)
+			}
+		}()
+		go func() {
+			<-ctx.Done()
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = metricsServer.Shutdown(shutdownCtx)
+		}()
+	}
 	go func() {
 		ticker := time.NewTicker(controller.ConfigPollInterval)
 		defer ticker.Stop()

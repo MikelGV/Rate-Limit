@@ -53,6 +53,21 @@ Source CIDRs in `ip_allowlist` skip rules on the `ip` identity key only; `user` 
 ## Observability and privacy-safe logging
 
 - Metrics are exposed in Prometheus text format by `gateway.Metrics()` and `gateway.MetricsHandler()` (the gateway binary serves `/metrics` on `--metrics-listen`, default `:9090`). Metric labels are limited to `rule`, `outcome`, and fail-open `reason`; identity values are never labels.
-- Metrics include `ratelimit_decisions_total{rule,outcome}`, the `ratelimit_check_duration_seconds` histogram, `ratelimit_active_buckets`, `ratelimit_evictions_total`, `ratelimit_failopen_total{reason}`, `ratelimit_config_version`, `ratelimit_config_reload_failures_total`, `ratelimit_hot_keys`, `ratelimit_directives_active`, `ratelimit_global_sync_age_seconds`, and `ratelimit_directives_stale` (1 when an active global rule has gone more than 10 sync intervals without a successful exchange).
+- Metrics include `ratelimit_decisions_total{rule,outcome}`, the `ratelimit_check_duration_seconds` histogram, `ratelimit_active_buckets`, `ratelimit_evictions_total`, `ratelimit_failopen_total{reason}`, `ratelimit_config_version`, `ratelimit_config_reload_failures_total`, `ratelimit_hot_keys`, `ratelimit_directives_active`, `ratelimit_global_sync_age_seconds`, `ratelimit_directives_stale` (1 when an active global rule has gone more than 10 sync intervals without a successful exchange), and the `ratelimit_global_overshoot_ratio{rule}` histogram (per-interval admitted rate vs. effective limit for hot global-rule keys).
+- The controller binary serves its own `/metrics` on `--metrics-listen` (default `:9092`) with `ratelimit_controller_instances_reporting`, the number of gateway instances seen within the controller liveness window.
 - Rejections emit sampled structured JSON logs with `rule_id`, `identity_type`, `endpoint`, and a truncated `key_token`. The sample rate is `rejection_log_sample_rate` in config (default `1`, all rejections). Raw IPs, user IDs, and API keys never appear in logs or metrics.
 - Key tokens are hex HMAC-SHA256 tokens of the identity key using the shared cluster secret (`cluster_secret` in config or `--cluster-secret` / `RATELIMIT_CLUSTER_SECRET`), so they are deterministic per secret and opaque. Logs only include the first 16 hex characters.
+
+## M5 load, fault, and experiment validation
+
+- `cmd/m5` is the repeatable M5 harness. It drives the assembled gateway and controller in-process, using deterministic virtual clocks for the load and experiment scenarios (plus wall-clock timing for the single-check and sustained-load scenarios), and records each measured value with PASS/FAIL against configurable thresholds.
+- Run the full suite (including 1,000,100 unique keys) and write the report:
+
+  ```sh
+  go run ./cmd/m5 -markdown docs/m5-results.md -json /tmp/m5-results.json
+  ```
+
+  Run one scenario with `-scenario <name>`. Threshold defaults are placeholders: X (`-x`, default 10%), Y (`-y`, default 5%), p99 (`-p99`, default 1ms), convergence (`-convergence-intervals`, `-convergence-tolerance`), post-idle burst bound (`-post-idle-max`, default 4x capacity), and local burst-rule bound (`-burst-max`, default 4x limit). Workload sizes are also flags; use `-h` for the full list.
+- Scenarios cover: single-check p99 microbenchmark, sustained peak RPS, 1M+ unique keys with memory/eviction evidence, cardinality attack with capped report and directive sizes, single hot-key contention, config reload under load, skewed load balancer false rejections, N-instance overshoot, many clients on one limit, local burst-rule overshoot, post-idle global burst, convergence after a demand step change, and controller outage.
+- The single-check benchmark is also available as `go test ./internal/m5 -bench BenchmarkSingleCheck -benchmem`.
+- Observed results, including overshoot, false rejections, latency, memory behavior, and the accepted post-idle burst bound of about N x capacity, are recorded in [`docs/m5-results.md`](docs/m5-results.md).
