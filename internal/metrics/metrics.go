@@ -6,6 +6,7 @@ package metrics
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,9 +19,22 @@ var DefaultCheckDurationBuckets = []float64{
 	0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10,
 }
 
+// DefaultGlobalOvershootRatioBuckets are histogram upper bounds for the
+// admitted-rate-to-limit ratio of hot global-rule keys.
+var DefaultGlobalOvershootRatioBuckets = []float64{
+	0.5, 0.75, 0.9, 0.95, 1, 1.05, 1.1, 1.25, 1.5, 2, 3, 4, 5,
+}
+
 type decisionLabel struct {
 	rule    string
 	outcome string
+}
+
+type ratioHistogram struct {
+	bounds []float64
+	counts []uint64
+	count  uint64
+	sum    float64
 }
 
 // GlobalStats are gateway control-plane health values supplied at scrape time.
@@ -44,6 +58,8 @@ type Registry struct {
 	checkCount  uint64
 	checkSum    float64
 
+	overshoot map[string]*ratioHistogram
+
 	configVersion        uint64
 	configReloadFailures uint64
 }
@@ -57,6 +73,7 @@ func New() *Registry {
 		failOpen:    make(map[string]uint64),
 		checkBounds: bounds,
 		checkCounts: make([]uint64, len(bounds)),
+		overshoot:   make(map[string]*ratioHistogram),
 	}
 }
 
@@ -86,6 +103,37 @@ func (r *Registry) ObserveCheckDuration(seconds float64) {
 	for i, bound := range r.checkBounds {
 		if seconds <= bound {
 			r.checkCounts[i]++
+			return
+		}
+	}
+}
+
+// ObserveGlobalOvershoot records one interval's admitted-rate-to-limit ratio
+// for a hot global-rule key. Negative values are clamped to zero; NaN and
+// infinite values are ignored because they carry no experiment signal.
+func (r *Registry) ObserveGlobalOvershoot(rule string, ratio float64) {
+	if math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+		return
+	}
+	if ratio < 0 {
+		ratio = 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	histogram := r.overshoot[rule]
+	if histogram == nil {
+		bounds := append([]float64(nil), DefaultGlobalOvershootRatioBuckets...)
+		histogram = &ratioHistogram{
+			bounds: bounds,
+			counts: make([]uint64, len(bounds)),
+		}
+		r.overshoot[rule] = histogram
+	}
+	histogram.count++
+	histogram.sum += ratio
+	for i, bound := range histogram.bounds {
+		if ratio <= bound {
+			histogram.counts[i]++
 			return
 		}
 	}
@@ -164,6 +212,29 @@ func (r *Registry) WritePrometheus(buf *bytes.Buffer, activeBuckets int, evictio
 	fmt.Fprintf(buf, "ratelimit_check_duration_seconds_bucket{le=\"+Inf\"} %d\n", r.checkCount)
 	fmt.Fprintf(buf, "ratelimit_check_duration_seconds_sum %s\n", formatFloat(r.checkSum))
 	fmt.Fprintf(buf, "ratelimit_check_duration_seconds_count %d\n", r.checkCount)
+
+	buf.WriteString("# HELP ratelimit_global_overshoot_ratio Admitted rate versus the effective limit for hot global-rule keys, observed per sync interval.\n")
+	buf.WriteString("# TYPE ratelimit_global_overshoot_ratio histogram\n")
+	overshootRules := make([]string, 0, len(r.overshoot))
+	for rule := range r.overshoot {
+		overshootRules = append(overshootRules, rule)
+	}
+	sort.Strings(overshootRules)
+	for _, rule := range overshootRules {
+		histogram := r.overshoot[rule]
+		var cumulative uint64
+		for i, bound := range histogram.bounds {
+			cumulative += histogram.counts[i]
+			fmt.Fprintf(buf, "ratelimit_global_overshoot_ratio_bucket{rule=\"%s\",le=\"%s\"} %d\n",
+				escapeLabel(rule), formatFloat(bound), cumulative)
+		}
+		fmt.Fprintf(buf, "ratelimit_global_overshoot_ratio_bucket{rule=\"%s\",le=\"+Inf\"} %d\n",
+			escapeLabel(rule), histogram.count)
+		fmt.Fprintf(buf, "ratelimit_global_overshoot_ratio_sum{rule=\"%s\"} %s\n",
+			escapeLabel(rule), formatFloat(histogram.sum))
+		fmt.Fprintf(buf, "ratelimit_global_overshoot_ratio_count{rule=\"%s\"} %d\n",
+			escapeLabel(rule), histogram.count)
+	}
 
 	buf.WriteString("# HELP ratelimit_active_buckets Current number of active buckets.\n")
 	buf.WriteString("# TYPE ratelimit_active_buckets gauge\n")

@@ -414,6 +414,7 @@ func (g *Gateway) buildReport(snapshot *config.Snapshot) []*controlpb.HotKeyUsag
 		cooldown = config.DefaultHotKeyCooldownIntervals
 	}
 	samples := g.hotTracker.report(activeGlobal, fillRatio, threshold, cooldown)
+	g.observeGlobalOvershoot(snapshot, samples)
 	limit := snapshot.KReport
 	if limit <= 0 {
 		limit = config.DefaultKReport
@@ -446,6 +447,41 @@ func (g *Gateway) buildReport(snapshot *config.Snapshot) []*controlpb.HotKeyUsag
 	g.controlMu.Unlock()
 	g.hotKeyGauge.Store(int64(len(report)))
 	return report
+}
+
+// observeGlobalOvershoot records, for each hot key in the interval just
+// reported, the local admitted rate divided by that key's effective global
+// limit (rule refill rate times its current refill share).
+func (g *Gateway) observeGlobalOvershoot(snapshot *config.Snapshot, samples []hotKeySample) {
+	if snapshot == nil {
+		return
+	}
+	interval := syncIntervalFor(snapshot).Seconds()
+	if interval <= 0 {
+		return
+	}
+	rules := make(map[string]limiter.Rule, len(snapshot.Rules))
+	for _, rule := range snapshot.Rules {
+		if rule.Scope == limiter.ScopeGlobal {
+			rules[rule.ID] = rule
+		}
+	}
+	now := g.clock.Now()
+	for _, sample := range samples {
+		if sample.allowed+sample.rejected == 0 {
+			continue
+		}
+		rule, ok := rules[sample.ruleID]
+		if !ok {
+			continue
+		}
+		effectiveLimit := rule.RefillRate * g.shareFor(rule, sample.identityKey, snapshot, now)
+		if effectiveLimit <= 0 {
+			continue
+		}
+		admittedRate := float64(sample.allowed) / interval
+		g.metrics.ObserveGlobalOvershoot(rule.ID, admittedRate/effectiveLimit)
+	}
 }
 
 func (g *Gateway) applyExchangeResponse(resp *controlpb.ExchangeResponse, now time.Time) {
