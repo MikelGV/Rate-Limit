@@ -802,7 +802,7 @@ func newTestSystemWithSourceWithClock(t *testing.T, clk *fakeClock, src *memoryS
 	gw := gateway.New(opts)
 	sys := &testSystem{t: t, clock: clk, source: src, gateway: gw}
 	sys.handler = gw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sys.upstream++
+		sys.upstream.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("upstream"))
 	}))
