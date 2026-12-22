@@ -3,8 +3,6 @@ package gateway_test
 import (
 	"context"
 	"fmt"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -16,8 +14,92 @@ import (
 	"github.com/MikelGV/Rate-Limit/internal/gateway"
 )
 
+func TestConcurrentSingleAndMultiKeyRequestsStayBounded(t *testing.T) {
+	sys := newTestSystem(t, `
+rules:
+  - id: ip-rule
+    identity: ip
+    capacity: 10
+    refill_rate: 1
+    scope: local
+  - id: user-rule
+    identity: user
+    capacity: 10
+    refill_rate: 1
+    scope: local
+  - id: apikey-rule
+    identity: apikey
+    capacity: 10
+    refill_rate: 1
+    scope: local
+`)
+
+	const capacity = 10
+	const workers = 16
+	const iterations = 200
+	var singleAllowed, multiAllowed int64
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				req := httptest.NewRequest(http.MethodGet, "/resource", nil)
+				multi := (worker+i)%2 == 1
+				if multi {
+					req.RemoteAddr = "203.0.113.2:12345"
+					req.Header.Set("Authorization", "Bearer alice")
+					req.Header.Set("X-API-Key", "api-key-1")
+				} else {
+					req.RemoteAddr = "203.0.113.1:12345"
+				}
+				rec := httptest.NewRecorder()
+				sys.handler.ServeHTTP(rec, req)
+				switch rec.Code {
+				case http.StatusOK:
+					if multi {
+						atomic.AddInt64(&multiAllowed, 1)
+					} else {
+						atomic.AddInt64(&singleAllowed, 1)
+					}
+				case http.StatusTooManyRequests:
+					if rec.Header().Get("Retry-After") == "" {
+						errs <- fmt.Errorf("429 response is missing Retry-After")
+						return
+					}
+				default:
+					errs <- fmt.Errorf("status = %d, want 200 or 429", rec.Code)
+					return
+				}
+				for _, header := range []string{"RateLimit-Limit", "RateLimit-Remaining", "RateLimit-Reset"} {
+					if rec.Header().Get(header) == "" {
+						errs <- fmt.Errorf("response missing %s", header)
+						return
+					}
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent gateway request failed: %v", err)
+	}
+
+	if got := atomic.LoadInt64(&singleAllowed); got != capacity {
+		t.Fatalf("single-key allowed = %d, want exactly %d at a fixed clock", got, capacity)
+	}
+	if got := atomic.LoadInt64(&multiAllowed); got != capacity {
+		t.Fatalf("multi-key allowed = %d, want exactly %d at a fixed clock", got, capacity)
+	}
+	if got := sys.gateway.Stats().FailOpenTotal; got != 0 {
+		t.Fatalf("fail-open total = %d, want 0", got)
+	}
+}
+
 func TestConcurrentRequestsAndDirectiveUpdates(t *testing.T) {
-	clk := newFakeClock(time.Unix(1_700_000_000, 0).UTC())
 	var exchangeCalls atomic.Int64
 	client := controlFunc(func(ctx context.Context, req *controlpb.ExchangeRequest) (*controlpb.ExchangeResponse, error) {
 		call := exchangeCalls.Add(1)
@@ -34,15 +116,7 @@ func TestConcurrentRequestsAndDirectiveUpdates(t *testing.T) {
 		return &controlpb.ExchangeResponse{InstanceCount: 2, Directives: directives}, nil
 	})
 
-	gw := gateway.New(gateway.Options{
-		Clock:        clk,
-		ConfigSource: func() ([]byte, error) { return []byte(globalRuleConfig), nil },
-		Logger:       slog.New(slog.NewJSONHandler(io.Discard, nil)),
-		ControlPlane: client,
-	})
-	handler := gw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
+	sys := newTestSystemWithOptions(t, globalRuleConfig, gateway.Options{ControlPlane: client})
 
 	const workers = 8
 	const iterations = 200
@@ -53,8 +127,8 @@ func TestConcurrentRequestsAndDirectiveUpdates(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			gw.SyncOnce(context.Background())
-			clk.Advance(100 * time.Millisecond)
+			sys.gateway.SyncOnce(context.Background())
+			sys.clock.Advance(100 * time.Millisecond)
 		}
 	}()
 
@@ -66,7 +140,7 @@ func TestConcurrentRequestsAndDirectiveUpdates(t *testing.T) {
 				req := httptest.NewRequest(http.MethodGet, "/", nil)
 				req.RemoteAddr = fmt.Sprintf("203.0.113.%d:12345", (worker+i)%4+1)
 				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, req)
+				sys.handler.ServeHTTP(rec, req)
 				if rec.Code != http.StatusOK && rec.Code != http.StatusTooManyRequests {
 					errs <- fmt.Errorf("status = %d, want 200 or 429", rec.Code)
 					return
@@ -83,10 +157,10 @@ func TestConcurrentRequestsAndDirectiveUpdates(t *testing.T) {
 	for err := range errs {
 		t.Fatalf("concurrent gateway request failed: %v", err)
 	}
-	if got := gw.Stats().FailOpenTotal; got != 0 {
+	if got := sys.gateway.Stats().FailOpenTotal; got != 0 {
 		t.Fatalf("fail-open total = %d, want 0", got)
 	}
-	if got := gw.Stats().ActiveBuckets; got < 1 || got > 4 {
+	if got := sys.gateway.Stats().ActiveBuckets; got < 1 || got > 4 {
 		t.Fatalf("active buckets = %d, want within [1, 4]", got)
 	}
 	if exchangeCalls.Load() == 0 {

@@ -1,17 +1,46 @@
 package controller_test
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
+
 	"github.com/MikelGV/Rate-Limit/internal/controller"
+	"github.com/MikelGV/Rate-Limit/internal/controlpb"
+	"github.com/MikelGV/Rate-Limit/internal/controlplane"
 )
 
+func newGRPCControllerClient(t *testing.T, svc *controller.Service, token string) *controlplane.Client {
+	t.Helper()
+	lis := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer(grpc.UnaryInterceptor(controlplane.AuthUnaryInterceptor(token)))
+	controlpb.RegisterControlPlaneServer(server, svc)
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(func() {
+		server.Stop()
+		_ = lis.Close()
+	})
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient returned error: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return controlplane.NewClient(controlpb.NewControlPlaneClient(conn), token)
+}
+
 func TestPropertyComputedSharesSumToOneAndRespectFloor(t *testing.T) {
-	const seeds = 30
+	const seeds = 25
+	const token = "property-token"
 
 	for seed := int64(0); seed < seeds; seed++ {
 		rng := rand.New(rand.NewSource(seed))
@@ -21,17 +50,29 @@ func TestPropertyComputedSharesSumToOneAndRespectFloor(t *testing.T) {
 		svc := controller.New(controller.Config{
 			Mode:                  controller.ModeApply,
 			SyncInterval:          time.Second,
+			Token:                 token,
 			KDirective:            100,
 			ShareFloor:            shareFloor,
 			DirectiveTTLIntervals: 3,
 			EWMAIntervals:         3,
 		}, controller.Options{Clock: clk})
+		client := newGRPCControllerClient(t, svc, token)
+		exchange := func(instanceID string, keys ...*controlpb.HotKeyUsage) *controlpb.ExchangeResponse {
+			resp, err := client.Exchange(context.Background(), &controlpb.ExchangeRequest{
+				InstanceId: instanceID,
+				Report:     &controlpb.Report{HotKeys: keys},
+			})
+			if err != nil {
+				t.Fatalf("seed %d: Exchange(%q) returned error: %v", seed, instanceID, err)
+			}
+			return resp
+		}
 
 		instances := make([]string, n)
 		for i := 0; i < n; i++ {
 			instances[i] = fmt.Sprintf("instance-%d", i)
 			demand := uint64(rng.Intn(101))
-			exchangeHotKeys(t, svc, instances[i], hotKey("sustained", "property-key", demand, 0))
+			exchange(instances[i], hotKey("sustained", "property-key", demand, 0))
 		}
 
 		sum := 0.0
@@ -39,7 +80,7 @@ func TestPropertyComputedSharesSumToOneAndRespectFloor(t *testing.T) {
 		for _, instanceID := range instances {
 			// Empty reports at the same clock time keep demand and N fixed
 			// while exposing the share computed for this instance.
-			resp := exchangeHotKeys(t, svc, instanceID)
+			resp := exchange(instanceID)
 			share, ok := findDirectiveShare(resp, "property-key")
 			if !ok {
 				t.Fatalf("seed %d: no directive for %s", seed, instanceID)

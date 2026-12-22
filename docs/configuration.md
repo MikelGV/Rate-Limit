@@ -41,7 +41,7 @@ Unknown fields are rejected. An empty or malformed YAML file is rejected as a wh
 | `rules` | empty | Every entry must be valid; rule IDs unique and non-empty | List of rules. Every matching rule applies; there is no first-match behavior. |
 | `bucket_cap` | `100000` | Integer > 0 | Maximum number of buckets held per instance. At the cap the least-recently-used bucket is evicted; the next check trims to a lowered cap. A recreated bucket starts full. |
 | `cluster_secret` | Built-in default, overridden by `--cluster-secret` / `RATELIMIT_CLUSTER_SECRET`, and by `cluster_secret` when set (config takes precedence) | Any non-empty string for real correlation | Shared secret used to derive opaque HMAC-SHA256 **key tokens** for logs and control-plane traffic. Rotating it deliberately resets correlation with existing state. |
-| `sync_interval` | `1s` | Positive Go duration (`1s`, `500ms`) | Fixed period between an instance's report and directive exchange with the controller. Used for liveness, directive TTL, and global-rule validation. |
+| `sync_interval` | `1s` | Positive Go duration (`1s`, `500ms`) | Fixed period between an instance's report and directive exchange with the controller. Used for report cadence, the stale-directive threshold, and global-rule validation. |
 | `instance_id` | empty | Required when `controller.address` is set | Identifier this gateway instance reports to the controller. |
 | `instance_count_hint` | `1` | Integer > 0 | Live instance count `N` used for default shares before the first successful controller exchange. |
 | `hot_key_threshold` | `0.5` | Finite number in `(0, 1]` | A global-rule bucket is a **hot key** while its fill ratio is below this threshold or it rejected a request since the last report. |
@@ -56,7 +56,7 @@ Unknown fields are rejected. An empty or malformed YAML file is rejected as a wh
 
 | Field | Default | Validation | Meaning |
 |---|---|---|---|
-| `controller.address` | empty | Non-empty host:port to enable reporting | Controller gRPC address. When empty, the gateway still enforces global rules on default shares using `instance_count_hint` but does not exchange reports. |
+| `controller.address` | empty | Non-empty address to enable reporting; expected `host:port`, syntax is not validated during config parsing | Controller gRPC address. When empty, the gateway still enforces global rules on default shares using `instance_count_hint` but does not exchange reports. |
 | `controller.token` | empty | Required (non-whitespace) when `controller.address` is set | Shared bearer token sent as gRPC `authorization` metadata. |
 | `controller.timeout` | `500ms`, or half of `sync_interval` when `sync_interval` is at most `500ms` | Positive Go duration strictly less than `sync_interval` | Per-exchange RPC deadline. A timeout, late response, or auth failure is a missed interval and never affects the request path. |
 
@@ -140,7 +140,7 @@ ewma_intervals: 3
 | Controller mode | Behavior |
 |---|---|
 | `off` | Skips share computation and demand recording; returns live instance count `N` with no directives. Instances stay on default shares. |
-| `observe` | Records demand, computes shares, and logs them (`computed refill share` with rule ID, truncated key token, instance ID, share, aggregate demand, instance count), but returns no directives. Instances stay on default shares. |
+| `observe` | Records demand, computes shares, and logs up to `k_directive` shares (`computed refill share` with rule ID, truncated key token, instance ID, share, aggregate demand, instance count), but returns no directives. Instances stay on default shares. |
 | `apply` | Records demand, computes shares, and returns directives for the `k_directive` hottest identity keys by aggregate demand, including identity keys an instance has not seen. |
 
 ### Share computation

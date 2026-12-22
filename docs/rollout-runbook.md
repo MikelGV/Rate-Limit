@@ -18,7 +18,7 @@ The controller has its own **controller mode** in controller config:
 |---|---|
 | `off` | Skips share computation and demand recording; no directives. Instances stay on **default shares** `1/N`. |
 | `observe` | Computes and logs shares, sends no directives. Instances stay on default shares. |
-| `apply` | Computes and sends **directives** for the hottest keys; instances apply **refill shares**. |
+| `apply` | Computes and sends **directives** for the hottest identity keys; instances apply **refill shares**. |
 
 Both config files are polled every 2 seconds (gateway rules/modes and controller mode reload without a deploy). Gateway controller client `address`/`token` and controller `listen`/`token`/tunables are fixed at process start; see [`docs/configuration.md`](configuration.md#reload-behavior). Modes are the primary kill switches; no state cleanup is needed because buckets, directives, and controller state are in memory.
 
