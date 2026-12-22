@@ -15,9 +15,18 @@ RateLimit is a rate limiter built in golang (or maybe c++)
 **Workflow**
 Branching, releases, and versioning follow the git flow in [`docs/git-flow.md`](docs/git-flow.md).
 
+**Documentation**
+- [Client contract](docs/client-contract.md): headers, 429 body, retry behavior, omitted headers.
+- [Configuration reference](docs/configuration.md): gateway and controller schemas, validation, identity extraction, reload behavior, flags.
+- [Operations](docs/operations.md): logging/privacy, S3 retention, metrics, dashboard, proposed alerts.
+- [Rollout and off-ramp runbook](docs/rollout-runbook.md): phases, rollback via modes, controller outage, drop-by-ratio contingency.
+- [Final review](docs/final-review.md): M6 acceptance evidence and spec verification.
+- [M5 validation results](docs/m5-results.md): load, fault, and experiment measurements.
+- [Design](DESIGN.md), [glossary](GLOSSARY.md), and [ADRs](docs/adr/).
+
 ## Request identity
 
-The gateway extracts an `ip` identity key from every request (IPv6 keyed by /64, `X-Forwarded-For` honored only from `trusted_proxies`). Credentials are validated by a stub validator that trusts `Authorization: Bearer <user>` and `X-API-Key: <key>`; after successful validation it attaches `user` and `apikey` identity keys. A request with an API key produces all three keys.
+The gateway extracts an `ip` identity key from every request (IPv6 keyed by /64, `X-Forwarded-For` honored only from `trusted_proxies`). Credentials are validated by a stub validator that trusts `Authorization: Bearer <user>` and `X-API-Key: <api-key>`; after successful validation it attaches `user` and `apikey` identity keys. A request with an API key produces all three keys (a standalone API key is also its own user principal).
 
 Source CIDRs in `ip_allowlist` skip rules on the `ip` identity key only; `user` and `apikey` rules still apply. Every matching rule is checked atomically, and rate-limit headers describe the selected bucket (smallest fill ratio on allowed requests, longest-wait empty bucket on rejected requests).
 
@@ -53,7 +62,7 @@ Source CIDRs in `ip_allowlist` skip rules on the `ip` identity key only; `user` 
 ## Observability and privacy-safe logging
 
 - Metrics are exposed in Prometheus text format by `gateway.Metrics()` and `gateway.MetricsHandler()` (the gateway binary serves `/metrics` on `--metrics-listen`, default `:9090`). Metric labels are limited to `rule`, `outcome`, and fail-open `reason`; identity values are never labels.
-- Metrics include `ratelimit_decisions_total{rule,outcome}`, the `ratelimit_check_duration_seconds` histogram, `ratelimit_active_buckets`, `ratelimit_evictions_total`, `ratelimit_failopen_total{reason}`, `ratelimit_config_version`, `ratelimit_config_reload_failures_total`, `ratelimit_hot_keys`, `ratelimit_directives_active`, `ratelimit_global_sync_age_seconds`, `ratelimit_directives_stale` (1 when an active global rule has gone more than 10 sync intervals without a successful exchange), and the `ratelimit_global_overshoot_ratio{rule}` histogram (per-interval admitted rate vs. effective limit for hot global-rule keys).
+- Metrics include `ratelimit_decisions_total{rule,outcome}`, `ratelimit_would_reject_total{rule}`, the `ratelimit_check_duration_seconds` histogram, `ratelimit_active_buckets`, `ratelimit_evictions_total`, `ratelimit_failopen_total{reason}`, `ratelimit_config_version`, `ratelimit_config_reload_failures_total`, `ratelimit_hot_keys`, `ratelimit_directives_active`, `ratelimit_global_sync_age_seconds`, `ratelimit_directives_stale` (1 when the gateway has a controller client and a non-`off` global rule, and sync age exceeds 10 sync intervals), and the `ratelimit_global_overshoot_ratio{rule}` histogram (per-interval admitted rate vs. effective limit for hot global-rule keys).
 - The controller binary serves its own `/metrics` on `--metrics-listen` (default `:9092`) with `ratelimit_controller_instances_reporting`, the number of gateway instances seen within the controller liveness window.
 - Rejections emit sampled structured JSON logs with `rule_id`, `identity_type`, `endpoint`, and a truncated `key_token`. The sample rate is `rejection_log_sample_rate` in config (default `1`, all rejections). Raw IPs, user IDs, and API keys never appear in logs or metrics.
 - Key tokens are hex HMAC-SHA256 tokens of the identity key using the shared cluster secret (`cluster_secret` in config or `--cluster-secret` / `RATELIMIT_CLUSTER_SECRET`), so they are deterministic per secret and opaque. Logs only include the first 16 hex characters.

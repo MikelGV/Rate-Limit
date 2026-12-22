@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ type testSystem struct {
 	source   *memorySource
 	gateway  *gateway.Gateway
 	handler  http.Handler
-	upstream int
+	upstream atomic.Int64
 }
 
 func newTestSystem(t *testing.T, yamlConfig string, trustedProxies ...string) *testSystem {
@@ -57,7 +58,7 @@ func newTestSystemWithSource(t *testing.T, src *memorySource, opts gateway.Optio
 	gw := gateway.New(opts)
 	sys := &testSystem{t: t, clock: clk, source: src, gateway: gw}
 	sys.handler = gw.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sys.upstream++
+		sys.upstream.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("upstream"))
 	}))
@@ -683,7 +684,7 @@ rules:
 					}
 				}
 			}
-			if got := sys.upstream; got != 2 {
+			if got := sys.upstream.Load(); got != 2 {
 				t.Fatalf("upstream requests = %d, want 2", got)
 			}
 			if got := sys.gateway.Stats().FailOpenTotal; got != 2 {
@@ -1679,7 +1680,7 @@ func TestShadowRuleNeverRejectsOrContributesHeadersAndCountsWouldRejects(t *test
 			}
 		}
 	}
-	if got := sys.upstream; got != 4 {
+	if got := sys.upstream.Load(); got != 4 {
 		t.Fatalf("upstream requests = %d, want 4", got)
 	}
 	if got := sys.gateway.Stats().ActiveBuckets; got != 1 {
